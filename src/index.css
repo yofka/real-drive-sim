@@ -1287,3 +1287,223 @@ input[type='range'] {
   overflow: hidden;
   position: relative;
 }
+
+/* Dashboard Car Navi / Smartphone Navi Widget */
+.carnavi-collapsed {
+  position: absolute;
+  top: 136px;
+  left: 16px;
+  z-index: 20;
+}
+
+.carnavi-unit {
+  position: absolute;
+  top: 132px;
+  left: 16px;
+  z-index: 20;
+  background: #0f1722;
+  border: 3px solid #2b384a;
+  border-radius: 18px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  color: #f8fafc;
+}
+
+.carnavi-unit.mode-smartphone {
+  width: 248px;
+}
+
+.carnavi-unit.mode-carnavi {
+  width: 344px;
+  border-radius: 12px;
+  border-width: 4px;
+}
+
+.carnavi-banner {
+  background: #0c6b4e;
+  padding: 9px 10px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.carnavi-banner.imminent {
+  background: #0e5bb5;
+}
+
+.carnavi-turn-arrow {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.16);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.carnavi-turn-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.carnavi-turn-dist-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.carnavi-turn-dist {
+  font-family: var(--font-mono);
+  font-size: 1.15rem;
+  font-weight: 700;
+  line-height: 1.05;
+}
+
+.carnavi-turn-action {
+  font-size: 0.78rem;
+  font-weight: 700;
+  opacity: 0.95;
+}
+
+.carnavi-turn-label {
+  font-size: 0.73rem;
+  opacity: 0.9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.carnavi-icon-btn {
+  border: none;
+  background: rgba(0, 0, 0, 0.24);
+  color: #fff;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.carnavi-then-strip {
+  background: #084c37;
+  padding: 4px 10px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.carnavi-map-wrap {
+  position: relative;
+  width: 100%;
+  background: #e2e8f0;
+}
+
+.carnavi-unit.mode-smartphone .carnavi-map-wrap {
+  height: 224px;
+}
+
+.carnavi-unit.mode-carnavi .carnavi-map-wrap {
+  height: 168px;
+}
+
+.carnavi-map-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.carnavi-map-controls {
+  position: absolute;
+  left: 7px;
+  top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.carnavi-map-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 23, 34, 0.16);
+  background: rgba(255, 255, 255, 0.92);
+  color: #1e293b;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+}
+
+.carnavi-map-btn:hover {
+  background: #ffffff;
+}
+
+.carnavi-voice-caption {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  background: rgba(15, 23, 34, 0.86);
+  color: #f8fafc;
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 0.7rem;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.carnavi-footer {
+  background: #131c28;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.carnavi-eta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: #cbd5e1;
+}
+
+.carnavi-eta strong {
+  font-family: var(--font-mono);
+  font-size: 0.92rem;
+  color: #4ade80;
+}
+
+.carnavi-footer-btns {
+  display: flex;
+  gap: 5px;
+}
+
+.carnavi-mini-btn {
+  flex: 1;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.carnavi-mini-btn.active {
+  background: rgba(26, 115, 232, 0.35);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+

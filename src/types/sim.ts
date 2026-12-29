@@ -149,6 +149,8 @@ export type CoachingMode = 'assist' | 'exam';
 export type CameraViewMode = 'cockpit' | 'hood' | 'chase';
 export type GearPosition = 'P' | 'R' | 'N' | 'D';
 
+export type NaviDisplayMode = 'smartphone' | 'carnavi' | 'off';
+
 export interface SimulationConfig {
   vehicleClass: VehicleClassId;
   timeOfDay: TimeOfDay;
@@ -160,6 +162,9 @@ export interface SimulationConfig {
   requirePreDriveRoutine: boolean;
   voiceCoachEnabled: boolean;
   voiceRate: number; // 0.8..1.3
+  naviDisplayMode?: NaviDisplayMode;
+  naviVoiceEnabled?: boolean;
+  naviHeadingUp?: boolean;
   autoCameraLookOnSteer: boolean; // default false to prevent motion sickness
   segmentStartS: number;
   segmentEndS: number;

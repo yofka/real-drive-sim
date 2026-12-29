@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  ArrowUp,
   Camera,
   CheckCircle2,
   Eye,
@@ -19,12 +17,14 @@ import type {
   DriveSessionSummary,
   DrivingIncident,
   GearPosition,
+  NaviDisplayMode,
   RouteData,
   SimulationConfig,
   WheelCalibration,
 } from '../types/sim';
 import type { CoachMessage } from '../sim/AIInstructor';
 import { SimEngine, type HudSnapshot } from '../sim/SimEngine';
+import { CarNaviWidget } from './CarNaviWidget';
 
 interface DrivingViewProps {
   route: RouteData;
@@ -58,6 +58,9 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const [coachMsg, setCoachMsg] = useState<CoachMessage | null>(null);
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
   const [voiceOn, setVoiceOn] = useState(config.voiceCoachEnabled);
+  const [naviMode, setNaviMode] = useState<NaviDisplayMode>(config.naviDisplayMode ?? 'smartphone');
+  const [naviHeadingUp, setNaviHeadingUp] = useState<boolean>(config.naviHeadingUp ?? true);
+  const [naviVoiceOn, setNaviVoiceOn] = useState<boolean>(config.naviVoiceEnabled ?? true);
 
   const getMirrorRects = useCallback(
     () => ({
@@ -99,6 +102,10 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   useEffect(() => {
     engineRef.current?.setVoiceEnabled(voiceOn);
   }, [voiceOn]);
+
+  useEffect(() => {
+    engineRef.current?.setNaviVoiceEnabled(naviVoiceOn);
+  }, [naviVoiceOn]);
 
   const speedKmh = hud ? Math.round(Math.abs(hud.vehicle.speed) * 3.6) : 0;
   const isOverSpeed = hud ? speedKmh >= hud.speedLimit + 6 : false;
@@ -151,47 +158,21 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
-      {/* Top-Left Mini Navigation Card */}
-      <div className="hud-nav-card">
-        <div className="nav-turn-row">
-          <div className="nav-turn-icon">
-            {hud?.nextFeature?.feature.kind === 'turn_left' ? (
-              <ArrowLeft size={22} />
-            ) : hud?.nextFeature?.feature.kind === 'turn_right' ? (
-              <ArrowRight size={22} />
-            ) : hud?.nextFeature?.feature.kind === 'stop_sign' ? (
-              <AlertTriangle size={20} />
-            ) : (
-              <ArrowUp size={22} />
-            )}
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div className="nav-turn-dist">
-              {hud?.nextFeature ? `${hud.nextFeature.distanceMeters} m` : 'まもなくゴール'}
-            </div>
-            <div className="nav-turn-label">
-              {hud?.nextFeature?.feature.label ?? 'ゴール付近・安全に減速'}
-            </div>
-          </div>
-        </div>
-        <div className="route-progress-track">
-          <div
-            className="route-progress-fill"
-            style={{ width: `${Math.round((hud?.progressRatio ?? 0) * 100)}%` }}
-          />
-        </div>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            fontSize: '0.75rem',
-            color: 'var(--text-on-dark-muted)',
-          }}
-        >
-          <span>残り {hud ? (hud.remainingMeters / 1000).toFixed(2) : '0.00'} km</span>
-          <span>入力: {hud?.input.source === 'wheel' ? 'ハンコン' : 'キーボード'}</span>
-        </div>
-      </div>
+      {/* Live Dashboard Car Navi / Smartphone Navi (Heading-Up / North-Up + Turn-by-Turn Voice) */}
+      {hud && (
+        <CarNaviWidget
+          route={route}
+          vehicle={hud.vehicle}
+          guidance={hud.navGuidance}
+          mode={naviMode}
+          headingUp={naviHeadingUp}
+          voiceEnabled={naviVoiceOn}
+          onChangeMode={setNaviMode}
+          onToggleHeadingUp={() => setNaviHeadingUp((v) => !v)}
+          onToggleVoice={() => setNaviVoiceOn((v) => !v)}
+          onRepeatVoice={() => engineRef.current?.repeatNaviGuidance()}
+        />
+      )}
 
       {/* Top-Right Score & Session Controls */}
       <div className="hud-top-right-controls">

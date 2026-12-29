@@ -14,6 +14,7 @@ import type {
 import { sampleRouteAtS } from '../services/geoProjection';
 import { AIInstructor, type CoachMessage } from './AIInstructor';
 import { createAgentVisual, type AgentVisual } from './AgentMeshFactory';
+import { CarNavVoice, type CarNavGuidance } from './CarNavVoice';
 import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
 import { InputManager, type InputAction } from './InputManager';
 import { ReplayRecorder } from './ReplayRecorder';
@@ -33,6 +34,7 @@ export interface HudSnapshot {
   elapsedSec: number;
   viewMode: CameraViewMode;
   nextFeature: { feature: RouteFeature; distanceMeters: number } | null;
+  navGuidance: CarNavGuidance;
   stopStatus: StopSignStatus | null;
   preDriveReady: boolean;
   needsLights: boolean;
@@ -66,6 +68,8 @@ export class SimEngine {
   private recorder: ReplayRecorder;
   private rules: RuleEngine;
   private instructor: AIInstructor;
+  private carNav: CarNavVoice;
+  private latestNavGuidance: CarNavGuidance;
 
   private agentVisuals = new Map<string, AgentVisual>();
   private viewMode: CameraViewMode = 'cockpit';
@@ -120,7 +124,7 @@ export class SimEngine {
     this.roadBuilder = new RoadBuilder(route, config.segmentStartS, config.segmentEndS, isRain);
     this.scene.add(this.roadBuilder.group);
 
-    // 3. Build Physics, Cockpit, AI Traffic, Recorder, Rules, Coach
+    // 3. Build Physics, Cockpit, AI Traffic, Recorder, Rules, Coach, CarNav
     this.physics = new VehiclePhysics(
       config.vehicleClass,
       config.weather,
@@ -139,6 +143,14 @@ export class SimEngine {
       config.voiceRate,
       callbacks.onCoachMessage,
     );
+    this.carNav = new CarNavVoice(
+      route,
+      config.segmentStartS,
+      config.segmentEndS,
+      config.naviVoiceEnabled ?? true,
+    );
+    this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
+
     this.rules = new RuleEngine(route, config, this.physics.spec, this.recorder, (inc) => {
       callbacks.onIncident(inc);
       this.instructor.announceIncident(inc);
@@ -156,18 +168,21 @@ export class SimEngine {
     });
     this.resizeObserver.observe(container);
 
-    // Opening instructor welcome
+    // Opening announcements (Car Navi start + AI Instructor welcome)
+    this.carNav.announceStart();
+    this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
+
     if (config.requirePreDriveRoutine) {
       this.instructor.speak(
         '教習を始めます。まずシートベルト、エンジン始動、シフトをD、サイドブレーキ解除の順で発進準備をしましょう。',
         'info',
-        true,
+        false,
       );
     } else {
       this.instructor.speak(
-        '走行を開始します。焦らず、歩行者や自転車・路駐に気をつけて安全ペースで走りましょう。',
+        '走行を開始します。カーナビの地図と音声を確認しながら安全ペースで走りましょう。',
         'info',
-        true,
+        false,
       );
     }
 
@@ -181,6 +196,15 @@ export class SimEngine {
 
   public setVoiceEnabled(enabled: boolean): void {
     this.instructor.setVoiceEnabled(enabled);
+  }
+
+  public setNaviVoiceEnabled(enabled: boolean): void {
+    this.carNav.setEnabled(enabled);
+  }
+
+  public repeatNaviGuidance(): void {
+    this.carNav.repeatCurrentGuidance(this.physics.state.s);
+    this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
   }
 
   public setPaused(paused: boolean): void {
@@ -263,9 +287,10 @@ export class SimEngine {
       this.traffic.step(dt, this.simTimeSec, this.physics.state);
       this.roadBuilder.updateSignalLights((idx) => getSignalColorAtTime(idx, this.simTimeSec));
 
-      // 3. Rule Engine & Instructor
+      // 3. Rule Engine, Instructor & Car Navi Voice
       this.rules.step(dt, this.simTimeSec, this.physics.state, input, this.traffic.agents, hitBoundary);
       this.instructor.updateProactiveCoaching(this.route, this.physics.state, this.traffic.agents);
+      this.latestNavGuidance = this.carNav.step(this.physics.state.s);
 
       // 4. Dashcam replay recording
       this.recorder.recordFrame(this.simTimeSec, this.physics.state, this.traffic.agents, input.brake > 0.15);
@@ -327,6 +352,7 @@ export class SimEngine {
         nextFeature: nextF
           ? { feature: nextF, distanceMeters: Math.round(nextF.s - this.physics.state.s) }
           : null,
+        navGuidance: { ...this.latestNavGuidance },
         stopStatus: this.rules.activeStopStatus ? { ...this.rules.activeStopStatus } : null,
         preDriveReady: this.physics.isPreDriveReady(),
         needsLights:

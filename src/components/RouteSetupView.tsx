@@ -697,13 +697,74 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
               />
             </label>
             <label className="toggle-row">
-              <span>AI教官の日本語音声コーチング（Web Speech）</span>
+              <span>AI教官の日本語音声コーチング（危険予知・アドバイス）</span>
               <input
                 type="checkbox"
                 checked={config.voiceCoachEnabled}
                 onChange={(e) => onChangeConfig({ ...config, voiceCoachEnabled: e.target.checked })}
               />
             </label>
+          </div>
+
+          {/* Car Navi / Smartphone Navi Training */}
+          <div className="section-block">
+            <h2 className="section-heading">カーナビ・スマホナビ練習</h2>
+            <p className="section-hint">
+              実車の地図（進行方向上回転）を見ながら、300m・100m・まもなく右左折のナビ音声に従って運転する練習ができます。
+            </p>
+            <div className="choice-grid">
+              {(
+                [
+                  ['smartphone', 'スマホ縦置き', 'Yahoo!/Google風'],
+                  ['carnavi', '車載ナビ横', 'ワイド地図表示'],
+                  ['off', 'ナビOFF', '画面表示なし'],
+                ] as const
+              ).map(([m, title, sub]) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`choice-card ${(config.naviDisplayMode ?? 'smartphone') === m ? 'selected' : ''}`}
+                  onClick={() => onChangeConfig({ ...config, naviDisplayMode: m })}
+                >
+                  <span className="choice-title">{title}</span>
+                  <span className="choice-sub">{sub}</span>
+                </button>
+              ))}
+            </div>
+
+            <label className="toggle-row">
+              <span>カーナビ音声案内（300m先・100m先・まもなく右左折）</span>
+              <input
+                type="checkbox"
+                checked={config.naviVoiceEnabled ?? true}
+                onChange={(e) => onChangeConfig({ ...config, naviVoiceEnabled: e.target.checked })}
+              />
+            </label>
+            <label className="toggle-row">
+              <span>地図を進行方向上（ヘディングアップ）で回転表示</span>
+              <input
+                type="checkbox"
+                checked={config.naviHeadingUp ?? true}
+                onChange={(e) => onChangeConfig({ ...config, naviHeadingUp: e.target.checked })}
+              />
+            </label>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() =>
+                onChangeConfig({
+                  ...config,
+                  coachingMode: 'exam',
+                  voiceCoachEnabled: false,
+                  naviDisplayMode: 'smartphone',
+                  naviVoiceEnabled: true,
+                  naviHeadingUp: true,
+                })
+              }
+            >
+              ナビ本番モード（AI教官OFF・スマホナビの地図と声だけで走る）
+            </button>
           </div>
         </div>
 
