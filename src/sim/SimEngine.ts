@@ -1,0 +1,384 @@
+import * as THREE from 'three';
+import type {
+  CameraViewMode,
+  ControlInputState,
+  DriveSessionSummary,
+  DrivingIncident,
+  GearPosition,
+  RouteData,
+  RouteFeature,
+  SimulationConfig,
+  VehicleState,
+  WheelCalibration,
+} from '../types/sim';
+import { sampleRouteAtS } from '../services/geoProjection';
+import { AIInstructor, type CoachMessage } from './AIInstructor';
+import { createAgentVisual, type AgentVisual } from './AgentMeshFactory';
+import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
+import { InputManager, type InputAction } from './InputManager';
+import { ReplayRecorder } from './ReplayRecorder';
+import { RoadBuilder } from './RoadBuilder';
+import { RuleEngine, type StopSignStatus } from './RuleEngine';
+import { SceneryBuilder } from './SceneryBuilder';
+import { TrafficSimulation, getSignalColorAtTime } from './TrafficAI';
+import { VehiclePhysics } from './VehiclePhysics';
+
+export interface HudSnapshot {
+  vehicle: VehicleState;
+  input: ControlInputState;
+  speedLimit: number;
+  score: number;
+  progressRatio: number;
+  remainingMeters: number;
+  elapsedSec: number;
+  viewMode: CameraViewMode;
+  nextFeature: { feature: RouteFeature; distanceMeters: number } | null;
+  stopStatus: StopSignStatus | null;
+  preDriveReady: boolean;
+  needsLights: boolean;
+  needsWipers: boolean;
+  paused: boolean;
+}
+
+export interface SimCallbacks {
+  onHudUpdate: (hud: HudSnapshot) => void;
+  onIncident: (incident: DrivingIncident) => void;
+  onCoachMessage: (msg: CoachMessage) => void;
+  onFinish: (summary: DriveSessionSummary) => void;
+  getMirrorRects: () => MirrorSlotRects;
+}
+
+export class SimEngine {
+  private container: HTMLElement;
+  private route: RouteData;
+  private config: SimulationConfig;
+  private callbacks: SimCallbacks;
+
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private roadBuilder: RoadBuilder;
+  private sceneryBuilder: SceneryBuilder;
+  private cockpit: CockpitAndMirrors;
+  private inputManager: InputManager;
+  private physics: VehiclePhysics;
+  private traffic: TrafficSimulation;
+  private recorder: ReplayRecorder;
+  private rules: RuleEngine;
+  private instructor: AIInstructor;
+
+  private agentVisuals = new Map<string, AgentVisual>();
+  private viewMode: CameraViewMode = 'cockpit';
+  private paused = false;
+  private finished = false;
+  private rafId = 0;
+  private lastFrameTime = 0;
+  private simTimeSec = 0;
+  private hudEmitAccum = 0;
+  private resizeObserver: ResizeObserver;
+
+  constructor(
+    container: HTMLElement,
+    route: RouteData,
+    config: SimulationConfig,
+    wheelCalibration: WheelCalibration,
+    callbacks: SimCallbacks,
+  ) {
+    this.container = container;
+    this.route = route;
+    this.config = config;
+    this.callbacks = callbacks;
+
+    // 1. Setup Three.js Renderer & Scene
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
+    this.renderer.autoClear = false;
+    container.innerHTML = '';
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(
+      64,
+      (container.clientWidth || 1280) / (container.clientHeight || 720),
+      0.15,
+      450,
+    );
+
+    // 2. Build 3D World
+    const isRain = config.weather === 'rain';
+    this.sceneryBuilder = new SceneryBuilder(
+      this.scene,
+      route,
+      config.segmentStartS,
+      config.segmentEndS,
+      config.timeOfDay,
+      config.weather,
+    );
+    this.scene.add(this.sceneryBuilder.group);
+
+    this.roadBuilder = new RoadBuilder(route, config.segmentStartS, config.segmentEndS, isRain);
+    this.scene.add(this.roadBuilder.group);
+
+    // 3. Build Physics, Cockpit, AI Traffic, Recorder, Rules, Coach
+    this.physics = new VehiclePhysics(
+      config.vehicleClass,
+      config.weather,
+      route.samples,
+      config.segmentStartS,
+      config.requirePreDriveRoutine,
+    );
+    this.cockpit = new CockpitAndMirrors(this.physics.spec);
+    this.scene.add(this.cockpit.vehicleGroup);
+
+    this.traffic = new TrafficSimulation(route, config);
+    this.recorder = new ReplayRecorder();
+    this.instructor = new AIInstructor(
+      config.coachingMode,
+      config.voiceCoachEnabled,
+      config.voiceRate,
+      callbacks.onCoachMessage,
+    );
+    this.rules = new RuleEngine(route, config, this.physics.spec, this.recorder, (inc) => {
+      callbacks.onIncident(inc);
+      this.instructor.announceIncident(inc);
+    });
+
+    this.inputManager = new InputManager(wheelCalibration, (action) => this.handleAction(action));
+    this.inputManager.attach();
+
+    this.resizeObserver = new ResizeObserver(() => {
+      const w = Math.max(320, this.container.clientWidth);
+      const h = Math.max(240, this.container.clientHeight);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(w, h);
+    });
+    this.resizeObserver.observe(container);
+
+    // Opening instructor welcome
+    if (config.requirePreDriveRoutine) {
+      this.instructor.speak(
+        '教習を始めます。まずシートベルト、エンジン始動、シフトをD、サイドブレーキ解除の順で発進準備をしましょう。',
+        'info',
+        true,
+      );
+    } else {
+      this.instructor.speak(
+        '走行を開始します。焦らず、歩行者や自転車・路駐に気をつけて安全ペースで走りましょう。',
+        'info',
+        true,
+      );
+    }
+
+    this.lastFrameTime = performance.now();
+    this.loop(this.lastFrameTime);
+  }
+
+  public setWheelCalibration(cal: WheelCalibration): void {
+    this.inputManager.setCalibration(cal);
+  }
+
+  public setVoiceEnabled(enabled: boolean): void {
+    this.instructor.setVoiceEnabled(enabled);
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+  }
+
+  public setViewMode(mode: CameraViewMode): void {
+    this.viewMode = mode;
+  }
+
+  public setGear(gear: GearPosition): void {
+    this.physics.setGear(gear, 1);
+  }
+
+  public handleAction(action: InputAction): void {
+    if (action === 'leftBlinker') this.physics.toggleBlinker('left');
+    else if (action === 'rightBlinker') this.physics.toggleBlinker('right');
+    else if (action === 'hazard') this.physics.toggleBlinker('hazard');
+    else if (action === 'shiftToggle') this.physics.cycleGear();
+    else if (action === 'cameraToggle') {
+      const order: CameraViewMode[] = ['cockpit', 'hood', 'chase'];
+      this.viewMode = order[(order.indexOf(this.viewMode) + 1) % order.length];
+    } else if (action === 'parkingBrake') {
+      this.physics.state.parkingBrakeOn = !this.physics.state.parkingBrakeOn;
+    } else if (action === 'headlights') {
+      this.physics.state.headlightsOn = !this.physics.state.headlightsOn;
+    } else if (action === 'wipers') {
+      this.physics.state.wipersOn = !this.physics.state.wipersOn;
+    } else if (action === 'seatbelt') {
+      this.physics.state.seatbeltOn = !this.physics.state.seatbeltOn;
+    } else if (action === 'engine') {
+      this.physics.state.engineOn = !this.physics.state.engineOn;
+    }
+  }
+
+  public finishSession(completed = false): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.instructor.stop();
+    const replayClips = this.recorder.flushAll();
+    const summary: DriveSessionSummary = {
+      route: this.route,
+      config: this.config,
+      durationSec: this.simTimeSec,
+      distanceMeters: Math.max(0, this.physics.state.s - this.config.segmentStartS),
+      totalScore: Math.round(this.rules.score),
+      axisScores: {
+        safetyCheck: Math.round(this.rules.axisScores.safetyCheck),
+        signalsStops: Math.round(this.rules.axisScores.signalsStops),
+        vulnerableUsers: Math.round(this.rules.axisScores.vulnerableUsers),
+        clearance: Math.round(this.rules.axisScores.clearance),
+        smoothness: Math.round(this.rules.axisScores.smoothness),
+      },
+      incidents: [...this.rules.incidents],
+      replayClips,
+      coachSummary: this.rules.buildCoachSummary(),
+      completed,
+    };
+    this.callbacks.onFinish(summary);
+  }
+
+  private loop = (now: number): void => {
+    if (this.finished) return;
+    this.rafId = requestAnimationFrame(this.loop);
+
+    const rawDt = (now - this.lastFrameTime) / 1000;
+    this.lastFrameTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+    const input = this.inputManager.poll(dt);
+
+    if (!this.paused) {
+      this.simTimeSec += dt;
+
+      // 1. Physics & corridor check
+      this.physics.step(dt, input, this.route.samples);
+      const hitBoundary = this.physics.constrainToCorridor(this.route.samples);
+
+      // 2. Traffic & Signals
+      this.traffic.step(dt, this.simTimeSec, this.physics.state);
+      this.roadBuilder.updateSignalLights((idx) => getSignalColorAtTime(idx, this.simTimeSec));
+
+      // 3. Rule Engine & Instructor
+      this.rules.step(dt, this.simTimeSec, this.physics.state, input, this.traffic.agents, hitBoundary);
+      this.instructor.updateProactiveCoaching(this.route, this.physics.state, this.traffic.agents);
+
+      // 4. Dashcam replay recording
+      this.recorder.recordFrame(this.simTimeSec, this.physics.state, this.traffic.agents, input.brake > 0.15);
+
+      // 5. Weather update
+      this.sceneryBuilder.updateRain(dt, this.physics.state.x, this.physics.state.z);
+
+      // 6. Sync 3D agent meshes
+      this.syncAgentMeshes();
+
+      // 7. Auto-complete when reaching end of selected segment
+      if (this.physics.state.s >= this.config.segmentEndS - 8) {
+        this.finishSession(true);
+        return;
+      }
+    }
+
+    // Sync Cockpit + Main Camera
+    this.cockpit.sync(
+      dt,
+      this.physics.state,
+      this.viewMode,
+      this.camera,
+      input.lookOffset,
+      this.config.autoCameraLookOnSteer,
+    );
+
+    // Render Main Viewport + 3 Live Rear-View Mirrors
+    this.renderer.setRenderTarget(null);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.camera);
+    if (this.viewMode !== 'chase') {
+      this.cockpit.renderMirrors(this.renderer, this.scene, this.callbacks.getMirrorRects());
+    }
+
+    // Emit HUD state at ~15Hz for smooth React UI without overhead
+    this.hudEmitAccum += dt;
+    if (this.hudEmitAccum >= 0.065) {
+      this.hudEmitAccum = 0;
+      const sample = sampleRouteAtS(this.route.samples, this.physics.state.s);
+      const span = Math.max(1, this.config.segmentEndS - this.config.segmentStartS);
+      const progressRatio = Math.max(
+        0,
+        Math.min(1, (this.physics.state.s - this.config.segmentStartS) / span),
+      );
+      const nextF = this.route.features.find(
+        (f) => f.s > this.physics.state.s + 2 && f.s <= this.config.segmentEndS,
+      );
+
+      this.callbacks.onHudUpdate({
+        vehicle: { ...this.physics.state },
+        input,
+        speedLimit: sample.speedLimit,
+        score: Math.round(this.rules.score),
+        progressRatio,
+        remainingMeters: Math.max(0, Math.round(this.config.segmentEndS - this.physics.state.s)),
+        elapsedSec: this.simTimeSec,
+        viewMode: this.viewMode,
+        nextFeature: nextF
+          ? { feature: nextF, distanceMeters: Math.round(nextF.s - this.physics.state.s) }
+          : null,
+        stopStatus: this.rules.activeStopStatus ? { ...this.rules.activeStopStatus } : null,
+        preDriveReady: this.physics.isPreDriveReady(),
+        needsLights:
+          this.config.timeOfDay === 'dusk' ||
+          this.config.timeOfDay === 'night' ||
+          this.config.weather === 'rain',
+        needsWipers: this.config.weather === 'rain',
+        paused: this.paused,
+      });
+    }
+  };
+
+  private syncAgentMeshes(): void {
+    const activeIds = new Set<string>();
+    const blinkOn = Math.floor(this.simTimeSec * 2.4) % 2 === 0;
+    const isRain = this.config.weather === 'rain';
+
+    for (const agent of this.traffic.agents) {
+      activeIds.add(agent.id);
+      let vis = this.agentVisuals.get(agent.id);
+      if (!vis) {
+        vis = createAgentVisual(agent, isRain);
+        this.agentVisuals.set(agent.id, vis);
+        this.scene.add(vis.group);
+      }
+      vis.group.position.set(agent.x, 0, agent.z);
+      vis.group.rotation.y = -agent.heading;
+
+      if (vis.hazardMat) {
+        vis.hazardMat.emissiveIntensity = agent.hazardLights && blinkOn ? 2.2 : 0.05;
+      }
+      if (vis.brakeMat) {
+        vis.brakeMat.emissiveIntensity = agent.brakeLights ? 2.2 : 0.25;
+      }
+    }
+
+    for (const [id, vis] of this.agentVisuals.entries()) {
+      if (!activeIds.has(id)) {
+        this.scene.remove(vis.group);
+        this.agentVisuals.delete(id);
+      }
+    }
+  }
+
+  public dispose(): void {
+    this.finished = true;
+    cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    this.inputManager.detach();
+    this.instructor.stop();
+    this.cockpit.dispose();
+    this.renderer.dispose();
+    this.container.innerHTML = '';
+  }
+}

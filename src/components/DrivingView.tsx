@@ -1,0 +1,550 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Camera,
+  CheckCircle2,
+  Eye,
+  Flag,
+  Lightbulb,
+  Pause,
+  Play,
+  Sliders,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  DriveSessionSummary,
+  DrivingIncident,
+  GearPosition,
+  RouteData,
+  SimulationConfig,
+  WheelCalibration,
+} from '../types/sim';
+import type { CoachMessage } from '../sim/AIInstructor';
+import { SimEngine, type HudSnapshot } from '../sim/SimEngine';
+
+interface DrivingViewProps {
+  route: RouteData;
+  config: SimulationConfig;
+  wheelCalibration: WheelCalibration;
+  onOpenWheelSettings: () => void;
+  onFinish: (summary: DriveSessionSummary) => void;
+  onAbortToSetup: () => void;
+}
+
+interface ActiveToast {
+  id: string;
+  incident: DrivingIncident;
+}
+
+export const DrivingView: React.FC<DrivingViewProps> = ({
+  route,
+  config,
+  wheelCalibration,
+  onOpenWheelSettings,
+  onFinish,
+  onAbortToSetup,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const leftMirrorRef = useRef<HTMLDivElement | null>(null);
+  const centerMirrorRef = useRef<HTMLDivElement | null>(null);
+  const rightMirrorRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<SimEngine | null>(null);
+
+  const [hud, setHud] = useState<HudSnapshot | null>(null);
+  const [coachMsg, setCoachMsg] = useState<CoachMessage | null>(null);
+  const [toasts, setToasts] = useState<ActiveToast[]>([]);
+  const [voiceOn, setVoiceOn] = useState(config.voiceCoachEnabled);
+
+  const getMirrorRects = useCallback(
+    () => ({
+      left: leftMirrorRef.current?.getBoundingClientRect() ?? null,
+      center: centerMirrorRef.current?.getBoundingClientRect() ?? null,
+      right: rightMirrorRef.current?.getBoundingClientRect() ?? null,
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const engine = new SimEngine(host, route, config, wheelCalibration, {
+      onHudUpdate: (snap) => setHud(snap),
+      onIncident: (inc) => {
+        setToasts((prev) => [{ id: inc.id, incident: inc }, ...prev].slice(0, 4));
+        window.setTimeout(() => {
+          setToasts((prev) => prev.filter((t) => t.id !== inc.id));
+        }, 5500);
+      },
+      onCoachMessage: (msg) => setCoachMsg(msg),
+      onFinish,
+      getMirrorRects,
+    });
+    engineRef.current = engine;
+
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, [route, config, getMirrorRects, onFinish]);
+
+  useEffect(() => {
+    engineRef.current?.setWheelCalibration(wheelCalibration);
+  }, [wheelCalibration]);
+
+  useEffect(() => {
+    engineRef.current?.setVoiceEnabled(voiceOn);
+  }, [voiceOn]);
+
+  const speedKmh = hud ? Math.round(Math.abs(hud.vehicle.speed) * 3.6) : 0;
+  const isOverSpeed = hud ? speedKmh >= hud.speedLimit + 6 : false;
+  const blinkOn = hud ? Math.floor(hud.elapsedSec * 2.4) % 2 === 0 : false;
+  const leftLit =
+    hud && blinkOn && (hud.vehicle.blinker === 'left' || hud.vehicle.blinker === 'hazard');
+  const rightLit =
+    hud && blinkOn && (hud.vehicle.blinker === 'right' || hud.vehicle.blinker === 'hazard');
+
+  const showPreDriveOverlay =
+    config.requirePreDriveRoutine && hud !== null && !hud.preDriveReady && speedKmh < 3;
+
+  return (
+    <div className="driving-screen">
+      {/* Three.js Main Viewport + Scissor-rendered Live Mirrors */}
+      <div ref={hostRef} className="sim-canvas-host" />
+
+      {/* 3 Live Rear-View Mirror Frames (transparent interior lets GPU mirror blit show cleanly) */}
+      {hud?.viewMode !== 'chase' && (
+        <div className="mirrors-strip">
+          <div
+            ref={leftMirrorRef}
+            className="mirror-frame side-mirror"
+            style={{ background: 'transparent' }}
+          >
+            <span className="mirror-label">左サイドミラー（巻き込み確認）</span>
+          </div>
+          <div
+            ref={centerMirrorRef}
+            className="mirror-frame center-mirror"
+            style={{ background: 'transparent' }}
+          >
+            <span className="mirror-label">ルームミラー</span>
+          </div>
+          <div
+            ref={rightMirrorRef}
+            className="mirror-frame side-mirror"
+            style={{ background: 'transparent', justifySelf: 'end' }}
+          >
+            <span className="mirror-label">右サイドミラー（路駐回避確認）</span>
+          </div>
+        </div>
+      )}
+
+      {/* AI Instructor Subtitle Banner */}
+      {coachMsg && (
+        <div className="instructor-banner" role="status" aria-live="polite">
+          <span className="instructor-badge">AI教官</span>
+          <p className="instructor-text">{coachMsg.text}</p>
+        </div>
+      )}
+
+      {/* Top-Left Mini Navigation Card */}
+      <div className="hud-nav-card">
+        <div className="nav-turn-row">
+          <div className="nav-turn-icon">
+            {hud?.nextFeature?.feature.kind === 'turn_left' ? (
+              <ArrowLeft size={22} />
+            ) : hud?.nextFeature?.feature.kind === 'turn_right' ? (
+              <ArrowRight size={22} />
+            ) : hud?.nextFeature?.feature.kind === 'stop_sign' ? (
+              <AlertTriangle size={20} />
+            ) : (
+              <ArrowUp size={22} />
+            )}
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div className="nav-turn-dist">
+              {hud?.nextFeature ? `${hud.nextFeature.distanceMeters} m` : 'まもなくゴール'}
+            </div>
+            <div className="nav-turn-label">
+              {hud?.nextFeature?.feature.label ?? 'ゴール付近・安全に減速'}
+            </div>
+          </div>
+        </div>
+        <div className="route-progress-track">
+          <div
+            className="route-progress-fill"
+            style={{ width: `${Math.round((hud?.progressRatio ?? 0) * 100)}%` }}
+          />
+        </div>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            fontSize: '0.75rem',
+            color: 'var(--text-on-dark-muted)',
+          }}
+        >
+          <span>残り {hud ? (hud.remainingMeters / 1000).toFixed(2) : '0.00'} km</span>
+          <span>入力: {hud?.input.source === 'wheel' ? 'ハンコン' : 'キーボード'}</span>
+        </div>
+      </div>
+
+      {/* Top-Right Score & Session Controls */}
+      <div className="hud-top-right-controls">
+        <div className="score-pill">
+          <div>
+            <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)' }}>安全スコア</div>
+            <div
+              className="score-number"
+              style={{
+                color:
+                  (hud?.score ?? 100) >= 85
+                    ? '#4ade80'
+                    : (hud?.score ?? 100) >= 65
+                      ? '#fbbf24'
+                      : '#f87171',
+              }}
+            >
+              {hud?.score ?? 100}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-dark btn-sm"
+              onClick={() => setVoiceOn((v) => !v)}
+              title="AI音声ガイド切替"
+            >
+              {voiceOn ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            </button>
+            <button
+              type="button"
+              className="btn btn-dark btn-sm"
+              onClick={() => engineRef.current?.setPaused(!(hud?.paused ?? false))}
+              title="一時停止"
+            >
+              {hud?.paused ? <Play size={15} /> : <Pause size={15} />}
+            </button>
+            <button
+              type="button"
+              className="btn btn-dark btn-sm"
+              onClick={onOpenWheelSettings}
+              title="ハンコン設定"
+            >
+              <Sliders size={15} />
+            </button>
+            <button
+              id="finish-drive-btn"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => engineRef.current?.finishSession(false)}
+            >
+              <Flag size={14} /> 終了・診断
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Real-Time Violation / Warning / Praise Toasts (City Car Driving style) */}
+      <div className="toast-stack">
+        {toasts.map(({ id, incident }) => (
+          <div key={id} className={`rule-toast ${incident.severity}`}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '0.84rem' }}>
+              <span>{incident.title}</span>
+              <span style={{ fontFamily: 'var(--font-mono)' }}>
+                {incident.scoreDelta > 0 ? `+${incident.scoreDelta}` : incident.scoreDelta}点
+              </span>
+            </div>
+            <div style={{ fontSize: '0.76rem', opacity: 0.94 }}>{incident.detail}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Stop Sign Live Check Assist */}
+      {hud?.stopStatus && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            bottom: 160,
+            transform: 'translateX(-50%)',
+            background: 'rgba(15, 23, 34, 0.92)',
+            border: '2px solid #ef4444',
+            borderRadius: 12,
+            padding: '10px 16px',
+            color: '#fff',
+            zIndex: 20,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 14,
+            fontSize: '0.84rem',
+          }}
+        >
+          <strong style={{ color: '#fca5a5' }}>止まれ（{Math.round(hud.stopStatus.distanceMeters)}m）</strong>
+          <span>
+            完全停止: {hud.stopStatus.stoppedSeconds.toFixed(1)} / 1.2秒{' '}
+            {hud.stopStatus.satisfied ? '✓' : ''}
+          </span>
+          <span style={{ color: hud.stopStatus.lookedLeft ? '#4ade80' : '#94a3b8' }}>
+            左確認(Z) {hud.stopStatus.lookedLeft ? '✓' : '未'}
+          </span>
+          <span style={{ color: hud.stopStatus.lookedRight ? '#4ade80' : '#94a3b8' }}>
+            右確認(C) {hud.stopStatus.lookedRight ? '✓' : '未'}
+          </span>
+        </div>
+      )}
+
+      {/* Pre-Drive Routine Checklist Card (City Car Driving inspired) */}
+      {showPreDriveOverlay && hud && (
+        <div className="predrive-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: '0.94rem' }}>発進前チェック（クリックまたはキーで操作）</strong>
+            <button
+              type="button"
+              className="btn btn-dark btn-sm"
+              onClick={() => {
+                if (!hud.vehicle.seatbeltOn) engineRef.current?.handleAction('seatbelt');
+                if (!hud.vehicle.engineOn) engineRef.current?.handleAction('engine');
+                engineRef.current?.setGear('D');
+                if (hud.vehicle.parkingBrakeOn) engineRef.current?.handleAction('parkingBrake');
+                if (hud.needsLights && !hud.vehicle.headlightsOn) engineRef.current?.handleAction('headlights');
+                if (hud.needsWipers && !hud.vehicle.wipersOn) engineRef.current?.handleAction('wipers');
+              }}
+            >
+              すべて完了にする
+            </button>
+          </div>
+          <div className="predrive-list">
+            <button
+              type="button"
+              className={`predrive-step ${hud.vehicle.seatbeltOn ? 'done' : ''}`}
+              onClick={() => engineRef.current?.handleAction('seatbelt')}
+            >
+              <span>1. シートベルト (B)</span>
+              {hud.vehicle.seatbeltOn ? <CheckCircle2 size={16} color="#4ade80" /> : <span>未装着</span>}
+            </button>
+            <button
+              type="button"
+              className={`predrive-step ${hud.vehicle.engineOn ? 'done' : ''}`}
+              onClick={() => engineRef.current?.handleAction('engine')}
+            >
+              <span>2. エンジン始動 (I)</span>
+              {hud.vehicle.engineOn ? <CheckCircle2 size={16} color="#4ade80" /> : <span>OFF</span>}
+            </button>
+            <button
+              type="button"
+              className={`predrive-step ${hud.vehicle.gear === 'D' ? 'done' : ''}`}
+              onClick={() => engineRef.current?.setGear('D')}
+            >
+              <span>3. ATシフト → D (G)</span>
+              {hud.vehicle.gear === 'D' ? <CheckCircle2 size={16} color="#4ade80" /> : <span>現在 {hud.vehicle.gear}</span>}
+            </button>
+            <button
+              type="button"
+              className={`predrive-step ${!hud.vehicle.parkingBrakeOn ? 'done' : ''}`}
+              onClick={() => engineRef.current?.handleAction('parkingBrake')}
+            >
+              <span>4. サイドB解除 (P)</span>
+              {!hud.vehicle.parkingBrakeOn ? <CheckCircle2 size={16} color="#4ade80" /> : <span>作動中</span>}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Look Left/Right Visual Badge */}
+      {hud && Math.abs(hud.input.lookOffset) > 0.3 && (
+        <div className="look-indicator">
+          <Eye size={14} style={{ marginRight: 6, verticalAlign: 'middle' }} />
+          {hud.input.lookOffset < 0 ? '左方向・死角を目視確認中' : '右方向・対向車を目視確認中'}
+        </div>
+      )}
+
+      {/* Pause Overlay */}
+      {hud?.paused && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: 420 }}>
+            <div className="modal-header">
+              <h2>一時停止中</h2>
+            </div>
+            <div className="modal-body" style={{ fontSize: '0.86rem' }}>
+              <div>操作ガイド（キーボード／ハンコン共通）：</div>
+              <ul style={{ margin: '4px 0', paddingLeft: 18 }}>
+                <li>アクセル / ブレーキ：ペダル または W / S（Space）</li>
+                <li>ハンドル：ハンコン または A / D</li>
+                <li>左・右ウインカー：パドルシフト または Q / E（ハザード H）</li>
+                <li>左右目視確認：十字キー または Z / C</li>
+                <li>シフト切替：G ／ 視点切替：V ／ ライト：L ／ ワイパー：R</li>
+              </ul>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={onAbortToSetup}>
+                ルート設定へ戻る
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => engineRef.current?.setPaused(false)}
+              >
+                運転を再開
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Instrument Cluster */}
+      <div className="hud-bottom-bar">
+        {/* Left: In-car switches */}
+        <div className="vehicle-switches">
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.seatbeltOn ? 'active' : 'warn'}`}
+            onClick={() => engineRef.current?.handleAction('seatbelt')}
+          >
+            ベルト(B)
+          </button>
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.engineOn ? 'active' : 'warn'}`}
+            onClick={() => engineRef.current?.handleAction('engine')}
+          >
+            エンジン(I)
+          </button>
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.parkingBrakeOn ? 'warn' : 'active'}`}
+            onClick={() => engineRef.current?.handleAction('parkingBrake')}
+          >
+            サイドB(P)
+          </button>
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.headlightsOn ? 'active' : hud?.needsLights ? 'warn' : ''}`}
+            onClick={() => engineRef.current?.handleAction('headlights')}
+          >
+            <Lightbulb size={13} /> ライト(L)
+          </button>
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.wipersOn ? 'active' : hud?.needsWipers ? 'warn' : ''}`}
+            onClick={() => engineRef.current?.handleAction('wipers')}
+          >
+            ワイパー(R)
+          </button>
+          <button
+            type="button"
+            className={`switch-btn ${hud?.vehicle.blinker === 'hazard' ? 'warn' : ''}`}
+            onClick={() => engineRef.current?.handleAction('hazard')}
+          >
+            ハザード(H)
+          </button>
+          <button
+            type="button"
+            className="switch-btn"
+            onClick={() => engineRef.current?.handleAction('cameraToggle')}
+          >
+            <Camera size={13} /> 視点(V):{' '}
+            {hud?.viewMode === 'cockpit' ? '運転席' : hud?.viewMode === 'hood' ? 'ボンネット' : '俯瞰'}
+          </button>
+        </div>
+
+        {/* Center: Speedometer, Speed Limit Sign, Blinkers, AT Shift */}
+        <div className="instrument-cluster">
+          <div className="speed-sign-badge" title="現在の制限速度">
+            {hud?.speedLimit ?? 40}
+          </div>
+
+          <button
+            type="button"
+            className={`blinker-lamp ${leftLit ? 'lit' : ''}`}
+            style={{ border: 'none' }}
+            onClick={() => engineRef.current?.handleAction('leftBlinker')}
+            title="左ウインカー (Q)"
+          >
+            <ArrowLeft size={18} />
+          </button>
+
+          <div className="speed-readout">
+            <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
+            <span className="speed-unit">km/h</span>
+          </div>
+
+          <button
+            type="button"
+            className={`blinker-lamp ${rightLit ? 'lit' : ''}`}
+            style={{ border: 'none' }}
+            onClick={() => engineRef.current?.handleAction('rightBlinker')}
+            title="右ウインカー (E)"
+          >
+            <ArrowRight size={18} />
+          </button>
+
+          <div className="gear-rack" aria-label="ATシフトレバー">
+            {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g) => (
+              <button
+                key={g}
+                type="button"
+                className={`gear-btn ${hud?.vehicle.gear === g ? 'active' : ''}`}
+                onClick={() => engineRef.current?.setGear(g)}
+              >
+                {g}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Right: Pedal & Steering Angle Live Telemetry */}
+        <div className="pedal-telemetry">
+          <div style={{ textAlign: 'center' }}>
+            <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)' }}>舵角</div>
+            <div
+              style={{
+                width: 42,
+                height: 42,
+                borderRadius: '50%',
+                border: '3px solid #64748b',
+                marginTop: 3,
+                position: 'relative',
+                transform: `rotate(${(hud?.input.steer ?? 0) * 180}deg)`,
+              }}
+            >
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: '50%',
+                  width: 4,
+                  height: 11,
+                  background: '#38bdf8',
+                  transform: 'translateX(-50%)',
+                }}
+              />
+            </div>
+          </div>
+          <div className="pedal-bar-wrap">
+            <div className="pedal-bar-track">
+              <div
+                className="pedal-bar-fill brake"
+                style={{ height: `${Math.round((hud?.input.brake ?? 0) * 100)}%` }}
+              />
+            </div>
+            <span>ブレーキ</span>
+          </div>
+          <div className="pedal-bar-wrap">
+            <div className="pedal-bar-track">
+              <div
+                className="pedal-bar-fill throttle"
+                style={{ height: `${Math.round((hud?.input.throttle ?? 0) * 100)}%` }}
+              />
+            </div>
+            <span>アクセル</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

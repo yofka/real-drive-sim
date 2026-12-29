@@ -1,0 +1,216 @@
+import {
+  VEHICLE_SPECS,
+  type ControlInputState,
+  type GearPosition,
+  type RouteSample,
+  type VehicleClassId,
+  type VehicleSpec,
+  type VehicleState,
+  type WeatherMode,
+} from '../types/sim';
+import {
+  forwardFromHeading,
+  frenetToWorld,
+  normalizeAngle,
+  worldToFrenet,
+} from '../services/geoProjection';
+
+const CREEP_SPEED_D_MS = 1.65; // ~6 km/h Japanese AT creep
+const CREEP_SPEED_R_MS = -1.35; // ~5 km/h reverse creep
+const MAX_FORWARD_MS = 25.0; // 90 km/h
+const MAX_REVERSE_MS = -6.5; // 23 km/h
+
+export class VehiclePhysics {
+  public spec: VehicleSpec;
+  public state: VehicleState;
+  private weather: WeatherMode;
+  private blinkerPeakSteer = 0;
+
+  constructor(
+    vehicleClass: VehicleClassId,
+    weather: WeatherMode,
+    samples: RouteSample[],
+    startS: number,
+    requirePreDriveRoutine: boolean,
+  ) {
+    this.spec = VEHICLE_SPECS[vehicleClass];
+    this.weather = weather;
+
+    const startLaneD = this.computeDefaultLeftLaneD(samples, startS);
+    const world = frenetToWorld(samples, startS, startLaneD);
+
+    this.state = {
+      x: world.x,
+      z: world.z,
+      heading: world.heading,
+      speed: 0,
+      steerAngle: 0,
+      gear: requirePreDriveRoutine ? 'P' : 'D',
+      engineOn: !requirePreDriveRoutine,
+      seatbeltOn: !requirePreDriveRoutine,
+      parkingBrakeOn: requirePreDriveRoutine,
+      headlightsOn: false,
+      wipersOn: weather === 'rain' && !requirePreDriveRoutine,
+      blinker: 'none',
+      s: startS,
+      d: startLaneD,
+      lateralAccel: 0,
+      longitudinalAccel: 0,
+      pitch: 0,
+      wheelSteerVisual: 0,
+    };
+  }
+
+  private computeDefaultLeftLaneD(samples: RouteSample[], s: number): number {
+    const world = frenetToWorld(samples, s, 0);
+    const halfRoad = world.sample.roadWidth / 2;
+    return -Math.max(1.05, Math.min(halfRoad - this.spec.width / 2 - 0.35, halfRoad * 0.52));
+  }
+
+  public isPreDriveReady(): boolean {
+    return this.state.seatbeltOn && this.state.engineOn && !this.state.parkingBrakeOn && this.state.gear === 'D';
+  }
+
+  public setGear(next: GearPosition, brakeInput: number): boolean {
+    // Realistic AT interlock: must be nearly stopped (and preferably braking) to shift P/R/D
+    if (Math.abs(this.state.speed) > 1.2) return false;
+    if (this.state.gear === 'P' && next !== 'P' && brakeInput < 0.05 && this.state.engineOn) {
+      // Allow UI button click shifting if stationary, still gentle
+    }
+    this.state.gear = next;
+    return true;
+  }
+
+  public cycleGear(): void {
+    const order: GearPosition[] = ['P', 'R', 'N', 'D'];
+    if (Math.abs(this.state.speed) > 1.5) return;
+    const idx = order.indexOf(this.state.gear);
+    this.state.gear = order[(idx + 1) % order.length];
+  }
+
+  public toggleBlinker(side: 'left' | 'right' | 'hazard'): void {
+    if (this.state.blinker === side) {
+      this.state.blinker = 'none';
+      this.blinkerPeakSteer = 0;
+    } else {
+      this.state.blinker = side;
+      this.blinkerPeakSteer = 0;
+    }
+  }
+
+  public step(dt: number, input: ControlInputState, samples: RouteSample[]): void {
+    const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+    const prevSpeed = this.state.speed;
+
+    // 1. Speed-sensitive steering response (easier precision at 50km/h, full lock at low speeds)
+    const speedKmh = Math.abs(this.state.speed) * 3.6;
+    const speedSteerScale = Math.max(0.42, 1 - speedKmh / 115);
+    const targetSteerAngle = input.steer * this.spec.maxSteerAngle * speedSteerScale;
+    this.state.steerAngle += (targetSteerAngle - this.state.steerAngle) * Math.min(1, clampedDt * 11);
+    this.state.wheelSteerVisual = input.steer * 2.5 * Math.PI * 0.5; // up to ~450 deg visual per side
+
+    // Blinker auto-cancel after completing a turn
+    if (this.state.blinker === 'left' || this.state.blinker === 'right') {
+      const signed = this.state.blinker === 'right' ? input.steer : -input.steer;
+      if (signed > this.blinkerPeakSteer) this.blinkerPeakSteer = signed;
+      if (this.blinkerPeakSteer > 0.28 && signed < 0.06 && Math.abs(this.state.speed) > 0.8) {
+        this.state.blinker = 'none';
+        this.blinkerPeakSteer = 0;
+      }
+    }
+
+    // 2. Longitudinal acceleration (AT creep + progressive pedal + rain grip)
+    const rainGrip = this.weather === 'rain' ? 0.77 : 1.0; // ~1.3x longer braking distance in rain
+    let accel = 0;
+
+    if (!this.state.engineOn || this.state.gear === 'P') {
+      // Strong holding force in Park or engine off
+      const stopDecel = this.state.gear === 'P' ? 9.5 : 1.2;
+      if (Math.abs(this.state.speed) < stopDecel * clampedDt) {
+        this.state.speed = 0;
+      } else {
+        this.state.speed -= Math.sign(this.state.speed) * stopDecel * clampedDt;
+      }
+    } else {
+      // Progressive throttle curve for gentle low-speed Japanese street driving
+      const throttleCurve = Math.pow(input.throttle, 1.35);
+      const brakeCurve = Math.pow(input.brake, 1.2);
+
+      if (this.state.gear === 'D') {
+        if (throttleCurve > 0.01) {
+          // Taper acceleration naturally at higher speed
+          const speedFactor = Math.max(0.25, 1 - Math.max(0, this.state.speed) / MAX_FORWARD_MS);
+          accel += throttleCurve * this.spec.maxAccel * speedFactor;
+        } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed < CREEP_SPEED_D_MS) {
+          // Authentic AT creep (~6 km/h equilibrium in D)
+          accel += 0.24 + 1.45 * (1 - Math.max(0, this.state.speed) / CREEP_SPEED_D_MS);
+        }
+      } else if (this.state.gear === 'R') {
+        if (throttleCurve > 0.01) {
+          accel -= throttleCurve * this.spec.maxAccel * 0.65;
+        } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed > CREEP_SPEED_R_MS) {
+          accel -= 0.24 + 1.3 * (1 - Math.max(0, -this.state.speed) / Math.abs(CREEP_SPEED_R_MS));
+        }
+      }
+
+      // Rolling resistance + aerodynamic drag
+      const drag = 0.24 * Math.sign(this.state.speed) + 0.0012 * this.state.speed * Math.abs(this.state.speed);
+      accel -= drag;
+
+      // Foot brake + parking brake
+      const brakeDecel =
+        brakeCurve * this.spec.maxBrake * rainGrip + (this.state.parkingBrakeOn ? 3.8 * rainGrip : 0);
+
+      let nextSpeed = this.state.speed + accel * clampedDt;
+      if (brakeDecel > 0.01) {
+        if (Math.abs(nextSpeed) <= brakeDecel * clampedDt) {
+          nextSpeed = 0;
+        } else {
+          nextSpeed -= Math.sign(nextSpeed) * brakeDecel * clampedDt;
+        }
+      }
+
+      // Prevent unintended rollback against selected gear
+      if (this.state.gear === 'D' && nextSpeed < 0) nextSpeed = 0;
+      if (this.state.gear === 'R' && nextSpeed > 0) nextSpeed = 0;
+      this.state.speed = Math.max(MAX_REVERSE_MS, Math.min(MAX_FORWARD_MS, nextSpeed));
+    }
+
+    // 3. Kinematic Ackermann Bicycle Model (accurately models inner-wheel off-tracking / 内輪差)
+    const yawRate = (this.state.speed / this.spec.wheelbase) * Math.tan(this.state.steerAngle);
+    this.state.heading = normalizeAngle(this.state.heading + yawRate * clampedDt);
+
+    const { fx, fz } = forwardFromHeading(this.state.heading);
+    this.state.x += fx * this.state.speed * clampedDt;
+    this.state.z += fz * this.state.speed * clampedDt;
+
+    // 4. Update accelerations and subtle suspension pitch (nose dive on braking)
+    this.state.longitudinalAccel = (this.state.speed - prevSpeed) / clampedDt;
+    this.state.lateralAccel = this.state.speed * yawRate;
+    const targetPitch = Math.max(-0.045, Math.min(0.03, this.state.longitudinalAccel * 0.006));
+    this.state.pitch += (targetPitch - this.state.pitch) * Math.min(1, clampedDt * 8);
+
+    // 5. Project back onto route Frenet coordinates (s, d)
+    const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
+    this.state.s = frenet.s;
+    this.state.d = frenet.d;
+  }
+
+  /**
+   * Soft boundary clamp only if vehicle wanders far beyond sidewalk/buildings (> halfRoad + 3.8m).
+   */
+  public constrainToCorridor(samples: RouteSample[]): boolean {
+    const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
+    const maxOffset = frenet.sample.roadWidth / 2 + (frenet.sample.hasSidewalk ? 2.4 : 1.4);
+    if (Math.abs(frenet.d) > maxOffset) {
+      const clampedD = Math.sign(frenet.d) * maxOffset;
+      const clamped = frenetToWorld(samples, frenet.s, clampedD);
+      this.state.x = clamped.x;
+      this.state.z = clamped.z;
+      this.state.d = clampedD;
+      this.state.speed *= 0.45;
+      return true;
+    }
+    return false;
+  }
+}
