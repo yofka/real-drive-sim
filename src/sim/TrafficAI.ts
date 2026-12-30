@@ -275,15 +275,29 @@ export class TrafficSimulation {
       return;
     }
 
-    // Pedestrian / student
+    // Pedestrian / student with randomized realistic crossing & dart-out psychology!
     const isCrosswalk = Boolean(slot.featureId);
     const isDartOut = Boolean(slot.dartOut);
     const startD = isCrosswalk
       ? -halfRoad - 0.55
       : isDartOut
-        ? -halfRoad + 0.5
+        ? -halfRoad + 0.35
         : -halfRoad - 0.45;
     const world = frenetToWorld(this.route.samples, slot.s, startD);
+
+    const roll = Math.random();
+    let pedIntent: TrafficAgent['pedIntent'] = 'wait_for_stop';
+    if (isDartOut) {
+      if (roll < 0.35) pedIntent = 'assertive_cross';
+      else if (roll < 0.65) pedIntent = 'hesitate_yield';
+      else pedIntent = 'hesitate_then_go';
+    } else if (isCrosswalk) {
+      if (roll < 0.30) pedIntent = 'assertive_cross';
+      else if (roll < 0.55) pedIntent = 'hesitate_yield';
+      else if (roll < 0.80) pedIntent = 'hesitate_then_go';
+      else pedIntent = 'wait_for_stop';
+    }
+
     this.agents.push({
       id: slot.id,
       kind: slot.kind,
@@ -293,12 +307,14 @@ export class TrafficSimulation {
       s: slot.s,
       d: startD,
       speed: isCrosswalk || isDartOut ? 0 : 1.25,
-      targetSpeed: 1.35,
+      targetSpeed: 1.45,
       width: 0.55,
       length: 0.55,
       height: slot.kind === 'student' ? 1.62 : 1.68,
       color: slot.kind === 'student' ? '#1e293b' : JACKET_COLORS[Math.floor(hashSeed(slot.s * 7) * JACKET_COLORS.length)],
       state: isCrosswalk ? 'waiting_crosswalk' : isDartOut ? 'darting_out' : 'cruising',
+      pedIntent,
+      homeD: startD,
       hazardLights: false,
       brakeLights: false,
       blinker: 'none',
@@ -407,22 +423,81 @@ export class TrafficSimulation {
     if (agent.kind === 'pedestrian' || agent.kind === 'student') {
       const distAhead = agent.s - player.s;
       const playerSpeedKmh = Math.abs(player.speed) * 3.6;
+      const intent = agent.pedIntent ?? 'wait_for_stop';
+      const homeD = agent.homeD ?? -halfRoad - 0.55;
+      const dir = agent.crossDirection ?? 1;
+      const hesitateLineD = -halfRoad + 0.95; // stepped ~1m into left edge
 
+      const syncPedWorld = (facingOffsetRad: number) => {
+        const w = frenetToWorld(samples, agent.s, agent.d);
+        agent.x = w.x;
+        agent.z = w.z;
+        agent.heading = normalizeAngle(w.heading + facingOffsetRad);
+      };
+
+      // 1. Crosswalk waiting trigger
       if (agent.state === 'waiting_crosswalk') {
-        // Cross when player yields (slows under 8 km/h within 24m) or is still far away
-        if (distAhead > 3 && distAhead < 24 && playerSpeedKmh < 8.5) {
-          agent.state = 'crossing';
+        if (intent === 'assertive_cross') {
+          // Steps out and commits to crossing as car approaches (< 36m) without waiting for full stop!
+          if (distAhead > 4 && distAhead < 36) {
+            agent.state = 'crossing';
+          }
+        } else if (intent === 'hesitate_yield' || intent === 'hesitate_then_go') {
+          // Starts stepping into crosswalk when car is within 32m, then notices car and hesitates
+          if (distAhead > 5 && distAhead < 32) {
+            agent.state = 'crossing';
+          }
+        } else {
+          // Polite wait_for_stop: crosses once car yields (< 9 km/h)
+          if (distAhead > 2.5 && distAhead < 24 && playerSpeedKmh < 9.0) {
+            agent.state = 'crossing';
+          }
         }
         return;
       }
 
+      // 2. Blind-spot dart-out trigger (from behind parked vehicle / wall)
+      if (agent.state === 'darting_out') {
+        if (!agent.resolved && distAhead > 5 && distAhead < 28 && playerSpeedKmh > 6) {
+          agent.d += dir * 1.65 * dt;
+          syncPedWorld(dir > 0 ? Math.PI / 2 : -Math.PI / 2);
+
+          if (intent === 'assertive_cross') {
+            // Commits to crossing ALL the way across the road!
+            if (agent.d > halfRoad + 1.1) {
+              agent.resolved = true;
+              agent.state = 'cruising';
+              agent.speed = 0.25;
+            }
+          } else if (agent.d >= -halfRoad + 1.35) {
+            // Peeks out past the parked vehicle, sees our car, and enters hesitation!
+            agent.state = 'hesitating';
+            agent.waitTimer = 0;
+            syncPedWorld(Math.PI); // turns to face approaching car
+          }
+        }
+        return;
+      }
+
+      // 3. Initial crossing movement (may transition into hesitation for hesitate_* personalities)
       if (agent.state === 'crossing') {
-        const dir = agent.crossDirection ?? 1;
-        agent.d += dir * 1.45 * dt;
-        const w = frenetToWorld(samples, agent.s, agent.d);
-        agent.x = w.x;
-        agent.z = w.z;
-        agent.heading = normalizeAngle(w.heading + (dir > 0 ? Math.PI / 2 : -Math.PI / 2));
+        agent.d += dir * 1.48 * dt;
+        syncPedWorld(dir > 0 ? Math.PI / 2 : -Math.PI / 2);
+
+        if (
+          (intent === 'hesitate_yield' || intent === 'hesitate_then_go') &&
+          !agent.resolved &&
+          agent.d >= hesitateLineD &&
+          distAhead > 4 &&
+          distAhead < 28
+        ) {
+          // Notices our approaching car right after stepping off curb -> pauses & looks at us!
+          agent.state = 'hesitating';
+          agent.waitTimer = 0;
+          syncPedWorld(Math.PI);
+          return;
+        }
+
         if (Math.abs(agent.d) > halfRoad + 1.1) {
           agent.resolved = true;
           agent.state = 'cruising';
@@ -431,29 +506,60 @@ export class TrafficSimulation {
         return;
       }
 
-      if (agent.state === 'darting_out') {
-        // Step out from behind parked car when player is ~24m away (enough time to react at 30-40km/h)
-        if (!agent.resolved && distAhead > 6 && distAhead < 25 && playerSpeedKmh > 10) {
-          agent.waitTimer += dt;
-          if (agent.d < -halfRoad + 2.35) {
-            agent.d += 1.55 * dt;
-          } else {
-            agent.resolved = true;
+      // 4. Hesitating (looking at player car, deciding whether to retreat or resume crossing!)
+      if (agent.state === 'hesitating') {
+        agent.waitTimer += dt;
+        syncPedWorld(Math.PI); // faces approaching car
+
+        if (intent === 'hesitate_yield') {
+          // After ~0.95s hesitation (or if car keeps coming fast), politely retreats back to curb
+          if (agent.waitTimer >= 0.95 || (distAhead < 11 && playerSpeedKmh > 18)) {
+            agent.state = 'retreating';
           }
-          const w = frenetToWorld(samples, agent.s, agent.d);
-          agent.x = w.x;
-          agent.z = w.z;
-          agent.heading = normalizeAngle(w.heading + Math.PI / 2);
+        } else {
+          // hesitate_then_go: if player slows down (< 18 km/h) OR after ~1.05s thinking car is yielding,
+          // suddenly resumes crossing briskly all the way across!
+          if ((playerSpeedKmh < 18 && agent.waitTimer >= 0.45) || agent.waitTimer >= 1.1) {
+            agent.state = 'resuming_cross';
+          }
         }
         return;
       }
 
-      // Shoulder walking
+      // 5. Politely retreating back off the lane
+      if (agent.state === 'retreating') {
+        agent.d -= dir * 1.25 * dt;
+        syncPedWorld(dir > 0 ? -Math.PI / 2 : Math.PI / 2);
+        if (agent.d <= homeD) {
+          agent.d = homeD;
+          agent.state = 'yielded_to_car';
+          agent.resolved = true;
+          syncPedWorld(Math.PI);
+        }
+        return;
+      }
+
+      // 6. Yielded to car (waits politely at curb until car passes)
+      if (agent.state === 'yielded_to_car') {
+        syncPedWorld(Math.PI);
+        return;
+      }
+
+      // 7. Resuming cross briskly ("oh, they're waiting for me!") all the way across!
+      if (agent.state === 'resuming_cross') {
+        agent.d += dir * 1.85 * dt;
+        syncPedWorld(dir > 0 ? Math.PI / 2 : -Math.PI / 2);
+        if (Math.abs(agent.d) > halfRoad + 1.1) {
+          agent.resolved = true;
+          agent.state = 'cruising';
+          agent.speed = 0.25;
+        }
+        return;
+      }
+
+      // 8. Shoulder walking
       agent.s += agent.speed * dt;
-      const w = frenetToWorld(samples, agent.s, agent.d);
-      agent.x = w.x;
-      agent.z = w.z;
-      agent.heading = w.heading;
+      syncPedWorld(0);
       return;
     }
 

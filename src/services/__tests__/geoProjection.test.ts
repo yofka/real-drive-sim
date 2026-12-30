@@ -5,7 +5,12 @@ import {
   localXZToGeo,
   worldToFrenet,
 } from '../geoProjection';
-import { buildPresetCommuteRoute } from '../presetRoutes';
+import {
+  buildDrillNarrowRoute,
+  buildDrillPickupRoute,
+  buildPresetCommuteRoute,
+  isBuildingClearOfRoad,
+} from '../presetRoutes';
 
 describe('geoProjection', () => {
   it('round-trips WGS84 <-> local XZ within millimeter precision', () => {
@@ -32,5 +37,22 @@ describe('geoProjection', () => {
 
     expect(back.s).toBeCloseTo(targetS, 0);
     expect(back.d).toBeCloseTo(targetD, 1);
+  });
+
+  it('ensures zero roadside walls or buildings intrude into the roadway on any preset route', () => {
+    const routes = [buildPresetCommuteRoute(), buildDrillNarrowRoute(), buildDrillPickupRoute()];
+    for (const r of routes) {
+      const walls = r.buildings.filter((b) => b.kind === 'wall');
+      for (const w of walls) {
+        // Wall must be thin perpendicular to road (width < 1m) and run parallel along road (depth >= 7m)
+        expect(w.width).toBeLessThan(1.0);
+        expect(w.depth).toBeGreaterThanOrEqual(7.0);
+      }
+      for (const b of r.buildings) {
+        expect(
+          isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, r.samples),
+        ).toBe(true);
+      }
+    }
   });
 });

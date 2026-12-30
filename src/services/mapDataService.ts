@@ -207,16 +207,29 @@ export async function fetchRealOsmRoute(
     return { ...cached, startLabel, endLabel };
   }
 
-  onProgress?.('OSRMから実際の道路ルートを取得中...');
-  const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`;
-  const osrmRes = await fetch(osrmUrl, { signal: AbortSignal.timeout(12000) });
-  if (!osrmRes.ok) {
-    throw new Error('ルート検索API（OSRM）に接続できませんでした。時間をおくかサンプルコースをご利用ください。');
+  onProgress?.('OpenStreetMap実道路ルートを検索中...');
+  const endpoints = [
+    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`,
+    `https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`,
+  ];
+
+  let route0: NonNullable<OsrmRouteResponse['routes']>[0] | null = null;
+  for (const url of endpoints) {
+    try {
+      const osrmRes = await fetch(url, { signal: AbortSignal.timeout(11000) });
+      if (!osrmRes.ok) continue;
+      const osrmJson = (await osrmRes.json()) as OsrmRouteResponse;
+      if (osrmJson.routes?.[0] && osrmJson.routes[0].geometry.coordinates.length >= 2) {
+        route0 = osrmJson.routes[0];
+        break;
+      }
+    } catch {
+      // Try next failover OSRM server
+    }
   }
-  const osrmJson = (await osrmRes.json()) as OsrmRouteResponse;
-  const route0 = osrmJson.routes?.[0];
-  if (!route0 || route0.geometry.coordinates.length < 2) {
-    throw new Error('指定された2点間の走行ルートが見つかりませんでした。道路付近をクリックしてください。');
+
+  if (!route0) {
+    throw new Error('実道路ルート検索API（OSRM）に接続できませんでした。少し時間をおいて「実ルート再検索」を押してください。');
   }
 
   const coords = route0.geometry.coordinates; // [lng, lat][]

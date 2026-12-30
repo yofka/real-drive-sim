@@ -25,6 +25,58 @@ function seededRandom(seed: number): () => number {
 }
 
 /**
+ * Verify that an oriented building/wall footprint (BoxGeometry width=X, depth=Z rotated by Y=rotation)
+ * never intrudes into the paved carriageway or sidewalk of ANY segment of the route (including corners).
+ */
+export function isBuildingClearOfRoad(
+  bx: number,
+  bz: number,
+  width: number,
+  depth: number,
+  rotation: number,
+  samples: RouteSample[],
+): boolean {
+  const hw = width / 2;
+  const hd = depth / 2;
+  const cos = Math.cos(rotation);
+  const sin = Math.sin(rotation);
+  const maxRadius = Math.hypot(hw, hd);
+
+  // Sample 9 points on the footprint (center, 4 corners, 4 edge midpoints)
+  const localPts: [number, number][] = [
+    [0, 0],
+    [-hw, -hd],
+    [hw, -hd],
+    [hw, hd],
+    [-hw, hd],
+    [0, -hd],
+    [0, hd],
+    [-hw, 0],
+    [hw, 0],
+  ];
+  // Three.js rotation.y = r maps local (lx, lz) -> world (lx*cos + lz*sin, -lx*sin + lz*cos)
+  const worldPts = localPts.map(([lx, lz]) => ({
+    x: bx + lx * cos + lz * sin,
+    z: bz - lx * sin + lz * cos,
+  }));
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const roadClearance = s.roadWidth / 2 + (s.hasSidewalk ? 2.1 : 0.85) + 0.55;
+    // Fast broad-phase rejection
+    const centerDist = Math.hypot(s.x - bx, s.z - bz);
+    if (centerDist > roadClearance + maxRadius + 2) continue;
+
+    for (const pt of worldPts) {
+      if (Math.hypot(s.x - pt.x, s.z - pt.z) < roadClearance) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Populate realistic Japanese roadside buildings alongside route samples,
  * respecting clearance from the roadway and avoiding overlap with existing OSM buildings.
  */
@@ -34,7 +86,10 @@ export function generateJapaneseRoadsideBuildings(
   seed = 104729,
 ): BuildingFootprint[] {
   const rand = seededRandom(seed);
-  const result: BuildingFootprint[] = [...existing];
+  // Filter any existing OSM buildings that might overlap the roadway
+  const result: BuildingFootprint[] = existing.filter((b) =>
+    isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, samples),
+  );
   const spacing = 18;
   let lastS = -spacing;
 
@@ -45,22 +100,24 @@ export function generateJapaneseRoadsideBuildings(
     const { rx, rz } = rightFromHeading(sample.heading);
     for (const side of [-1, 1] as const) {
       if (rand() < 0.16) continue; // occasional gap/parking lot
-      const halfRoad = sample.roadWidth / 2 + (sample.hasSidewalk ? 2.2 : 0.9);
-      let width = 7 + rand() * 5;
-      let depth = 6 + rand() * 5;
+      const halfRoad = sample.roadWidth / 2 + (sample.hasSidewalk ? 2.2 : 0.95);
+      // Note: with rotation.y = -sample.heading, `width` (local X) is perpendicular to the road
+      // and `depth` (local Z) runs parallel along the road!
+      let width = 6 + rand() * 4.5;
+      let depth = 7.5 + rand() * 5;
       let height = 6 + rand() * 3.5;
       let kind: BuildingFootprint['kind'] = 'house';
 
       if (sample.category === 'school_zone') {
         if (side === -1 && rand() < 0.35) {
           kind = 'school';
-          width = 18;
-          depth = 10;
+          width = 10;
+          depth = 18;
           height = 12.5;
         } else if (rand() < 0.3) {
           kind = 'wall';
-          width = 10;
-          depth = 0.6;
+          width = 0.45; // thin perpendicular to road
+          depth = 9.5;  // runs parallel along road edge
           height = 1.65;
         } else {
           kind = 'house';
@@ -69,42 +126,50 @@ export function generateJapaneseRoadsideBuildings(
       } else if (sample.category === 'shopping') {
         if (rand() < 0.14) {
           kind = 'convenience';
-          width = 12;
-          depth = 8;
+          width = 8;
+          depth = 12;
           height = 4.6;
         } else {
           kind = rand() < 0.55 ? 'shop' : 'apartment';
-          width = 9 + rand() * 5;
-          depth = 7 + rand() * 4;
+          width = 7 + rand() * 4;
+          depth = 9 + rand() * 5;
           height = kind === 'apartment' ? 11 + rand() * 7 : 6.5 + rand() * 4;
         }
       } else if (sample.category === 'arterial') {
         kind = rand() < 0.5 ? 'apartment' : 'shop';
-        width = 11 + rand() * 7;
-        depth = 8 + rand() * 5;
+        width = 8 + rand() * 5;
+        depth = 11 + rand() * 7;
         height = kind === 'apartment' ? 14 + rand() * 12 : 7 + rand() * 5;
       } else if (sample.category === 'residential' || sample.category === 'drill') {
         if (rand() < 0.24) {
           kind = 'wall';
-          width = 9;
-          depth = 0.5;
-          height = 1.6;
+          width = 0.42; // thin perpendicular to road
+          depth = 8.5;  // runs parallel along road edge
+          height = 1.55;
         } else {
           kind = rand() < 0.8 ? 'house' : 'apartment';
           height = kind === 'house' ? 6.0 + rand() * 2.6 : 10 + rand() * 4;
         }
       }
 
-      const offset = halfRoad + depth / 2 + 1.0 + rand() * 2.2;
+      const margin = kind === 'wall' ? 0.65 : 1.15 + rand() * 2.0;
+      const offset = halfRoad + width / 2 + margin;
       const bx = sample.x + rx * side * offset;
       const bz = sample.z + rz * side * offset;
+      const rotation = -sample.heading;
 
-      // Skip if too close to any existing building or road curve
+      // Guarantee zero intrusion into ANY part of the roadway or corners
+      if (!isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples)) {
+        continue;
+      }
+
+      // Skip if too close to any existing building
       let tooClose = false;
+      const rNew = Math.hypot(width / 2, depth / 2);
       for (let i = Math.max(0, result.length - 40); i < result.length; i++) {
         const b = result[i];
         const dist = Math.hypot(b.x - bx, b.z - bz);
-        if (dist < (b.width + width) * 0.42) {
+        if (dist < (Math.hypot(b.width / 2, b.depth / 2) + rNew) * 0.72) {
           tooClose = true;
           break;
         }
@@ -118,7 +183,7 @@ export function generateJapaneseRoadsideBuildings(
         width,
         depth,
         height,
-        rotation: -sample.heading,
+        rotation,
         kind,
         colorSeed: rand(),
       });

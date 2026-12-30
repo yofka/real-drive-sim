@@ -157,7 +157,7 @@ export class SimEngine {
     });
 
     this.inputManager = new InputManager(wheelCalibration, (action) => this.handleAction(action));
-    this.inputManager.attach();
+    this.inputManager.attach(container);
 
     this.resizeObserver = new ResizeObserver(() => {
       const w = Math.max(320, this.container.clientWidth);
@@ -207,6 +207,18 @@ export class SimEngine {
     this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
   }
 
+  public setTrackpadSteer(value: number, dragging = false): void {
+    this.inputManager.setTrackpadSteer(value, dragging);
+  }
+
+  public nudgeTrackpadSteer(delta: number): void {
+    this.inputManager.nudgeTrackpadSteer(delta);
+  }
+
+  public centerTrackpadSteer(): void {
+    this.inputManager.centerTrackpadSteer();
+  }
+
   public setPaused(paused: boolean): void {
     this.paused = paused;
   }
@@ -220,13 +232,25 @@ export class SimEngine {
   }
 
   public handleAction(action: InputAction): void {
+    const order: GearPosition[] = ['P', 'R', 'N', 'D'];
     if (action === 'leftBlinker') this.physics.toggleBlinker('left');
     else if (action === 'rightBlinker') this.physics.toggleBlinker('right');
+    else if (action === 'cancelBlinker') this.physics.state.blinker = 'none';
     else if (action === 'hazard') this.physics.toggleBlinker('hazard');
     else if (action === 'shiftToggle') this.physics.cycleGear();
-    else if (action === 'cameraToggle') {
-      const order: CameraViewMode[] = ['cockpit', 'hood', 'chase'];
-      this.viewMode = order[(order.indexOf(this.viewMode) + 1) % order.length];
+    else if (action === 'shiftP') this.physics.setGear('P', 1);
+    else if (action === 'shiftR') this.physics.setGear('R', 1);
+    else if (action === 'shiftN') this.physics.setGear('N', 1);
+    else if (action === 'shiftD') this.physics.setGear('D', 1);
+    else if (action === 'shiftUp') {
+      const idx = order.indexOf(this.physics.state.gear);
+      if (idx < order.length - 1) this.physics.setGear(order[idx + 1], 1);
+    } else if (action === 'shiftDown') {
+      const idx = order.indexOf(this.physics.state.gear);
+      if (idx > 0) this.physics.setGear(order[idx - 1], 1);
+    } else if (action === 'cameraToggle') {
+      const camOrder: CameraViewMode[] = ['cockpit', 'hood', 'chase'];
+      this.viewMode = camOrder[(camOrder.indexOf(this.viewMode) + 1) % camOrder.length];
     } else if (action === 'parkingBrake') {
       this.physics.state.parkingBrakeOn = !this.physics.state.parkingBrakeOn;
     } else if (action === 'headlights') {
@@ -274,7 +298,7 @@ export class SimEngine {
     this.lastFrameTime = now;
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
 
-    const input = this.inputManager.poll(dt);
+    const input = this.inputManager.poll(dt, this.physics.state.speed);
 
     if (!this.paused) {
       this.simTimeSec += dt;

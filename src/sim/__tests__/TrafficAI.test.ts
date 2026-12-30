@@ -147,4 +147,67 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(clips['clip_inc_1']).toBeDefined();
     expect(clips['clip_inc_1'].frames.length).toBeGreaterThan(50);
   });
+
+  it('models assertive crossing, hesitation-to-retreat, and hesitation-to-resume pedestrian behaviors', () => {
+    const makePed = (id: string, intent: TrafficAgent['pedIntent']): TrafficAgent => ({
+      id,
+      kind: 'pedestrian',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 150,
+      d: -3.05,
+      homeD: -3.05,
+      speed: 0,
+      targetSpeed: 1.45,
+      width: 0.55,
+      length: 0.55,
+      height: 1.65,
+      color: '#333',
+      state: 'waiting_crosswalk',
+      pedIntent: intent,
+      crossDirection: 1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    });
+
+    // 1. assertive_cross crosses ALL the way across the road without stopping for moving car
+    const traffic1 = new TrafficSimulation(route, TEST_CONFIG);
+    const pAssert = makePed('ped_assert', 'assertive_cross');
+    traffic1.agents = [pAssert];
+    for (let i = 0; i < 120; i++) {
+      traffic1.step(0.05, i * 0.05, makePlayer(130, -1.2, 5.5));
+    }
+    expect(pAssert.d).toBeGreaterThan(2.5);
+    expect(pAssert.resolved).toBe(true);
+
+    // 2. hesitate_yield steps out, sees car, hesitates, then retreats back to curb
+    const traffic2 = new TrafficSimulation(route, TEST_CONFIG);
+    const pYield = makePed('ped_yield', 'hesitate_yield');
+    traffic2.agents = [pYield];
+    let sawHesitating = false;
+    for (let i = 0; i < 100; i++) {
+      traffic2.step(0.05, i * 0.05, makePlayer(132, -1.2, 7.0));
+      if (pYield.state === 'hesitating') sawHesitating = true;
+    }
+    expect(sawHesitating).toBe(true);
+    expect(pYield.state).toBe('yielded_to_car');
+    expect(pYield.d).toBeCloseTo(-3.05, 1);
+
+    // 3. hesitate_then_go hesitates, then resumes crossing briskly when car slows
+    const traffic3 = new TrafficSimulation(route, TEST_CONFIG);
+    const pResume = makePed('ped_resume', 'hesitate_then_go');
+    traffic3.agents = [pResume];
+    let sawResuming = false;
+    for (let i = 0; i < 140; i++) {
+      traffic3.step(0.05, i * 0.05, makePlayer(132, -1.2, 2.5));
+      if (pResume.state === 'resuming_cross') sawResuming = true;
+    }
+    expect(sawResuming).toBe(true);
+    expect(pResume.d).toBeGreaterThan(2.5);
+  });
 });

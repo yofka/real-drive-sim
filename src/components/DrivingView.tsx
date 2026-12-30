@@ -444,7 +444,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             className={`blinker-lamp ${leftLit ? 'lit' : ''}`}
             style={{ border: 'none' }}
             onClick={() => engineRef.current?.handleAction('leftBlinker')}
-            title="左ウインカー (Q)"
+            title="左ウインカー (Q / ,)"
           >
             <ArrowLeft size={18} />
           </button>
@@ -459,18 +459,19 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             className={`blinker-lamp ${rightLit ? 'lit' : ''}`}
             style={{ border: 'none' }}
             onClick={() => engineRef.current?.handleAction('rightBlinker')}
-            title="右ウインカー (E)"
+            title="右ウインカー (E / .)"
           >
             <ArrowRight size={18} />
           </button>
 
-          <div className="gear-rack" aria-label="ATシフトレバー">
-            {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g) => (
+          <div className="gear-rack" aria-label="ATシフトレバー（1:P 2:R 3:N 4:D）">
+            {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g, idx) => (
               <button
                 key={g}
                 type="button"
                 className={`gear-btn ${hud?.vehicle.gear === g ? 'active' : ''}`}
                 onClick={() => engineRef.current?.setGear(g)}
+                title={`シフト ${g}（キー: ${idx + 1}）`}
               >
                 {g}
               </button>
@@ -478,32 +479,56 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Pedal & Steering Angle Live Telemetry */}
+        {/* Right: Trackpad Precision Steering Slider + Pedal Telemetry */}
         <div className="pedal-telemetry">
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)' }}>舵角</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 148 }}>
             <div
               style={{
-                width: 42,
-                height: 42,
-                borderRadius: '50%',
-                border: '3px solid #64748b',
-                marginTop: 3,
-                position: 'relative',
-                transform: `rotate(${(hud?.input.steer ?? 0) * 180}deg)`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                fontSize: '0.7rem',
+                color: 'var(--text-on-dark-muted)',
               }}
             >
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: '50%',
-                  width: 4,
-                  height: 11,
-                  background: '#38bdf8',
-                  transform: 'translateX(-50%)',
-                }}
-              />
+              <span>
+                精密操舵{' '}
+                <strong style={{ color: '#e2e8f0', fontFamily: 'var(--font-mono)' }}>
+                  {Math.abs(hud?.input.steer ?? 0) < 0.02
+                    ? '直進'
+                    : (hud?.input.steer ?? 0) < 0
+                      ? `左${Math.round(Math.abs(hud?.input.steer ?? 0) * 100)}%`
+                      : `右${Math.round((hud?.input.steer ?? 0) * 100)}%`}
+                </strong>
+              </span>
+              <button
+                type="button"
+                className="switch-btn"
+                style={{ padding: '2px 6px', fontSize: '0.66rem' }}
+                onClick={() => engineRef.current?.centerTrackpadSteer()}
+                title="ステアリングを中央へ戻す (X)"
+              >
+                中央(X)
+              </button>
+            </div>
+            <input
+              type="range"
+              aria-label="トラックパッド精密ステアリング"
+              min={-1}
+              max={1}
+              step={0.01}
+              value={hud?.input.steer ?? 0}
+              onPointerDown={(e) =>
+                engineRef.current?.setTrackpadSteer(parseFloat(e.currentTarget.value), true)
+              }
+              onChange={(e) => engineRef.current?.setTrackpadSteer(parseFloat(e.target.value), true)}
+              onPointerUp={(e) =>
+                engineRef.current?.setTrackpadSteer(parseFloat(e.currentTarget.value), false)
+              }
+              style={{ width: 148, accentColor: '#38bdf8' }}
+            />
+            <div style={{ fontSize: '0.64rem', color: 'var(--text-on-dark-muted)', lineHeight: 1.2 }}>
+              2本指左右スワイプ / ドラッグ / Shift+AD微調整 / 1-4ギア
             </div>
           </div>
           <div className="pedal-bar-wrap">

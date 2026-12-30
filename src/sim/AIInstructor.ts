@@ -150,7 +150,22 @@ export class AIInstructor {
       }
       if ((a.kind === 'pedestrian' || a.kind === 'student') && a.state === 'waiting_crosswalk' && !this.announcedIds.has(`xw_${a.id}`)) {
         this.announcedIds.add(`xw_${a.id}`);
-        this.speak('横断歩道で歩行者が待っています。手前で一時停止して譲りましょう。', 'info');
+        this.speak('横断歩道に歩行者がいます。そのまま渡り切る場合もあるので、手前で減速して見守りましょう。', 'info');
+        return;
+      }
+      if ((a.kind === 'pedestrian' || a.kind === 'student') && a.state === 'hesitating' && !this.announcedIds.has(`hs_${a.id}`)) {
+        this.announcedIds.add(`hs_${a.id}`);
+        this.speak('前方の歩行者が渡るか迷っています。急に横断を再開することがあるので速度を落としましょう。', 'warning', true);
+        return;
+      }
+      if ((a.kind === 'pedestrian' || a.kind === 'student') && a.state === 'resuming_cross' && !this.announcedIds.has(`rs_${a.id}`)) {
+        this.announcedIds.add(`rs_${a.id}`);
+        this.speak('歩行者が渡り始めました！手前でしっかり停止して待ちましょう。', 'warning', true);
+        return;
+      }
+      if ((a.kind === 'pedestrian' || a.kind === 'student') && a.state === 'yielded_to_car' && !this.announcedIds.has(`yd_${a.id}`)) {
+        this.announcedIds.add(`yd_${a.id}`);
+        this.speak('歩行者が遠慮して一歩引きました。周囲を確認してゆっくり通過しましょう。', 'good');
         return;
       }
     }

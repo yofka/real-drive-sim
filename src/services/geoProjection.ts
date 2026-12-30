@@ -220,6 +220,7 @@ export function resamplePolyline(
   }>,
   origin: GeoPoint,
   stepMeters = 4,
+  cornerRoundMeters = 1.8,
 ): RouteSample[] {
   if (rawPoints.length < 2) return [];
 
@@ -228,7 +229,7 @@ export function resamplePolyline(
     return { ...p, x, z };
   });
 
-  // Apply light corner rounding (Chaikin-style) for smoother realistic turn radii
+  // Apply gentle corner rounding so 3D road ribbons stay strictly inside real road boundaries
   const smoothed: typeof projected = [projected[0]];
   for (let i = 1; i < projected.length - 1; i++) {
     const prev = projected[i - 1];
@@ -236,9 +237,9 @@ export function resamplePolyline(
     const next = projected[i + 1];
     const d1 = Math.hypot(curr.x - prev.x, curr.z - prev.z);
     const d2 = Math.hypot(next.x - curr.x, next.z - curr.z);
-    if (d1 > 8 && d2 > 8) {
-      const cut1 = Math.min(0.22, 6 / d1);
-      const cut2 = Math.min(0.22, 6 / d2);
+    if (cornerRoundMeters > 0 && d1 > 5 && d2 > 5) {
+      const cut1 = Math.min(0.16, cornerRoundMeters / d1);
+      const cut2 = Math.min(0.16, cornerRoundMeters / d2);
       const p1x = curr.x - (curr.x - prev.x) * cut1;
       const p1z = curr.z - (curr.z - prev.z) * cut1;
       const p2x = curr.x + (next.x - curr.x) * cut2;

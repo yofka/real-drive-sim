@@ -458,13 +458,17 @@ export class RuleEngine {
         continue;
       }
 
-      // 6b. Crosswalk pedestrian priority (道交法38条)
+      // 6b. Crosswalk & active-crossing pedestrian priority (道交法38条)
+      // Note: if pedestrian politely retreated (`retreating` / `yielded_to_car`), do not falsely penalize!
       if (
         (agent.kind === 'pedestrian' || agent.kind === 'student') &&
-        (agent.state === 'waiting_crosswalk' || agent.state === 'crossing') &&
+        (agent.state === 'waiting_crosswalk' ||
+          agent.state === 'crossing' ||
+          agent.state === 'hesitating' ||
+          agent.state === 'resuming_cross') &&
         !this.evaluatedCrosswalks.has(agent.id)
       ) {
-        if (ds > 2 && ds < 14 && speedKmh < 2.0) {
+        if (ds > 2 && ds < 16 && speedKmh < 2.5) {
           this.evaluatedCrosswalks.add(agent.id);
           this.recordIncident(
             simTimeSec,
@@ -473,7 +477,7 @@ export class RuleEngine {
             'vulnerableUsers',
             'CROSSWALK_YIELD_GOOD',
             '横断歩道で歩行者に譲れました！',
-            '渡ろうとしている歩行者の手前でしっかり停止できました。',
+            '渡ろうとしている（または迷っている）歩行者の手前でしっかり停止できました。',
             '日本の道交法38条の模範的な対応です。',
             +3,
           );
@@ -486,8 +490,8 @@ export class RuleEngine {
             'vulnerableUsers',
             'CROSSWALK_VIOLATION',
             '横断歩道 歩行者妨害（道交法38条）',
-            '横断歩道で渡ろうとしている歩行者がいるのに一時停止せず通過しました。',
-            '信号のない横断歩道に人が立っていたら、必ず手前の停止線で止まりましょう。',
+            '横断しようとしている歩行者がいるのに一時停止せず通過しました。',
+            '歩行者が渡るか迷っているときも、急に横断を再開することがあるため必ず手前で止まりましょう。',
             -12,
           );
         }

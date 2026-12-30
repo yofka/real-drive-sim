@@ -81,6 +81,43 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
   const routeLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const pickModeRef = useRef(pickMode);
   pickModeRef.current = pickMode;
+  const startPointRef = useRef(startPoint);
+  startPointRef.current = startPoint;
+  const endPointRef = useRef(endPoint);
+  endPointRef.current = endPoint;
+  const startLabelRef = useRef(startLabel);
+  startLabelRef.current = startLabel;
+  const endLabelRef = useRef(endLabel);
+  endLabelRef.current = endLabel;
+  const fetchSeqRef = useRef(0);
+
+  const loadRealRouteFor = async (
+    sPt: GeoPoint,
+    ePt: GeoPoint,
+    sLbl: string,
+    eLbl: string,
+  ) => {
+    const seq = ++fetchSeqRef.current;
+    setLoadingRoute(true);
+    setErrorMessage(null);
+    setStatusMessage('実在の道路に沿ったルートを検索中...');
+    try {
+      const fetched = await fetchRealOsmRoute(sPt, ePt, sLbl, eLbl, (msg) => {
+        if (fetchSeqRef.current === seq) setStatusMessage(msg);
+      });
+      if (fetchSeqRef.current !== seq) return;
+      onSelectRoute(fetched);
+      setStatusMessage(
+        `実道路ルート取得完了：${(fetched.totalLengthMeters / 1000).toFixed(1)} km（約${fetched.estimatedMinutes}分）`,
+      );
+    } catch (err) {
+      if (fetchSeqRef.current !== seq) return;
+      setErrorMessage(err instanceof Error ? err.message : 'ルートの取得に失敗しました。');
+      setStatusMessage(null);
+    } finally {
+      if (fetchSeqRef.current === seq) setLoadingRoute(false);
+    }
+  };
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -98,13 +135,17 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
       if (!mode) return;
       const pt = { lat: ev.latlng.lat, lng: ev.latlng.lng };
       if (mode === 'start') {
+        const lbl = `地図指定の出発地 (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`;
         setStartPoint(pt);
-        setStartLabel(`地図で選択した出発地 (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
+        setStartLabel(lbl);
         setPickMode('end');
       } else {
+        const lbl = `地図指定の目的地 (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`;
         setEndPoint(pt);
-        setEndLabel(`地図で選択した目的地 (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
+        setEndLabel(lbl);
         setPickMode(null);
+        // Automatically fetch real road route once destination is picked!
+        void loadRealRouteFor(startPointRef.current, pt, startLabelRef.current, lbl);
       }
     });
 
@@ -132,18 +173,24 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
     tileLayerRef.current = L.tileLayer(url, { maxZoom: 18, attribution }).addTo(map);
   }, [mapLayer]);
 
-  // Render route polyline, active segment highlight, and feature markers on Leaflet map
+  // Render full-resolution route polyline, active segment highlight, and feature markers on Leaflet map
   useEffect(() => {
     const map = mapRef.current;
     const layer = routeLayerGroupRef.current;
     if (!map || !layer) return;
     layer.clearLayers();
 
-    const fullCoords: [number, number][] = route.samples
-      .filter((_, idx) => idx % 3 === 0 || idx === route.samples.length - 1)
-      .map((s) => [s.lat, s.lng]);
+    // Check whether start/end pins still correspond to the currently loaded route
+    const routeFirst = route.samples[0];
+    const routeLast = route.samples[route.samples.length - 1];
+    const pinsMatchRoute =
+      Boolean(routeFirst && routeLast) &&
+      Math.hypot(routeFirst.lat - startPoint.lat, routeFirst.lng - startPoint.lng) < 0.008 &&
+      Math.hypot(routeLast.lat - endPoint.lat, routeLast.lng - endPoint.lng) < 0.008;
 
-    if (fullCoords.length >= 2) {
+    if (pinsMatchRoute && route.samples.length >= 2) {
+      // Draw EVERY sample (no decimation) so curves follow real streets faithfully
+      const fullCoords: [number, number][] = route.samples.map((s) => [s.lat, s.lng]);
       L.polyline(fullCoords, {
         color: '#94a3b8',
         weight: 5,
@@ -153,7 +200,6 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
 
       const segCoords: [number, number][] = route.samples
         .filter((s) => s.s >= config.segmentStartS && s.s <= config.segmentEndS)
-        .filter((_, idx, arr) => idx % 2 === 0 || idx === arr.length - 1)
         .map((s) => [s.lat, s.lng]);
 
       if (segCoords.length >= 2) {
@@ -162,7 +208,31 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
           weight: 7,
           opacity: 0.95,
         }).addTo(layer);
-        map.fitBounds(activeLine.getBounds(), { padding: [46, 150], maxZoom: 16 });
+        if (!pickMode) {
+          map.fitBounds(activeLine.getBounds(), { padding: [46, 150], maxZoom: 16 });
+        }
+      }
+
+      // Feature markers inside active segment
+      for (const f of route.features) {
+        if (f.s < config.segmentStartS || f.s > config.segmentEndS) continue;
+        const color =
+          f.kind === 'stop_sign'
+            ? '#dc2626'
+            : f.kind === 'traffic_signal'
+              ? '#0e5bb5'
+              : f.kind === 'crosswalk'
+                ? '#d97706'
+                : '#16834a';
+        L.circleMarker([f.lat, f.lng], {
+          radius: 5,
+          color: '#ffffff',
+          weight: 1.5,
+          fillColor: color,
+          fillOpacity: 0.9,
+        })
+          .bindPopup(`<strong>${f.label}</strong><br/>${f.description ?? ''}`)
+          .addTo(layer);
       }
     }
 
@@ -186,29 +256,7 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
     })
       .bindPopup(`目的地：${endLabel}`)
       .addTo(layer);
-
-    // Feature markers inside active segment
-    for (const f of route.features) {
-      if (f.s < config.segmentStartS || f.s > config.segmentEndS) continue;
-      const color =
-        f.kind === 'stop_sign'
-          ? '#dc2626'
-          : f.kind === 'traffic_signal'
-            ? '#0e5bb5'
-            : f.kind === 'crosswalk'
-              ? '#d97706'
-              : '#16834a';
-      L.circleMarker([f.lat, f.lng], {
-        radius: 5,
-        color: '#ffffff',
-        weight: 1.5,
-        fillColor: color,
-        fillOpacity: 0.9,
-      })
-        .bindPopup(`<strong>${f.label}</strong><br/>${f.description ?? ''}`)
-        .addTo(layer);
-    }
-  }, [route, config.segmentStartS, config.segmentEndS, startPoint, endPoint, startLabel, endLabel]);
+  }, [route, config.segmentStartS, config.segmentEndS, startPoint, endPoint, startLabel, endLabel, pickMode]);
 
   const handleAddressSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,47 +273,39 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
 
   const applySearchResult = (item: GeocodeResult) => {
     const pt = { lat: item.lat, lng: item.lng };
-    if (searchTarget === 'start') {
-      setStartPoint(pt);
-      setStartLabel(item.label);
-    } else {
-      setEndPoint(pt);
-      setEndLabel(item.label);
-    }
     setSearchResults([]);
     setSearchQuery('');
     mapRef.current?.setView([item.lat, item.lng], 15);
-  };
-
-  const handleLoadRealRoute = async () => {
-    setLoadingRoute(true);
-    setErrorMessage(null);
-    setStatusMessage('実際の道路ルートを取得しています...');
-    try {
-      const fetched = await fetchRealOsmRoute(
-        startPoint,
-        endPoint,
-        startLabel,
-        endLabel,
-        (msg) => setStatusMessage(msg),
-      );
-      onSelectRoute(fetched);
-      setStatusMessage(`実ルート読込完了：${(fetched.totalLengthMeters / 1000).toFixed(1)} km（約${fetched.estimatedMinutes}分）`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'ルートの取得に失敗しました。');
-      setStatusMessage(null);
-    } finally {
-      setLoadingRoute(false);
+    if (searchTarget === 'start') {
+      setStartPoint(pt);
+      setStartLabel(item.label);
+      // Automatically route if destination is already set and different
+      if (Math.hypot(pt.lat - endPoint.lat, pt.lng - endPoint.lng) > 0.0005) {
+        void loadRealRouteFor(pt, endPoint, item.label, endLabel);
+      }
+    } else {
+      setEndPoint(pt);
+      setEndLabel(item.label);
+      if (Math.hypot(startPoint.lat - pt.lat, startPoint.lng - pt.lng) > 0.0005) {
+        void loadRealRouteFor(startPoint, pt, startLabel, item.label);
+      }
     }
   };
 
+  const handleLoadRealRoute = async () => {
+    await loadRealRouteFor(startPoint, endPoint, startLabel, endLabel);
+  };
+
   const handleSwapDirection = () => {
-    const prevStart = startPoint;
-    const prevStartLabel = startLabel;
-    setStartPoint(endPoint);
-    setStartLabel(endLabel);
-    setEndPoint(prevStart);
-    setEndLabel(prevStartLabel);
+    const nextStart = endPoint;
+    const nextStartLabel = endLabel;
+    const nextEnd = startPoint;
+    const nextEndLabel = startLabel;
+    setStartPoint(nextStart);
+    setStartLabel(nextStartLabel);
+    setEndPoint(nextEnd);
+    setEndLabel(nextEndLabel);
+    void loadRealRouteFor(nextStart, nextEnd, nextStartLabel, nextEndLabel);
   };
 
   const handleSaveFavorite = () => {
@@ -502,6 +542,7 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
                           setEndPoint(fav.end);
                           setStartLabel(fav.startLabel);
                           setEndLabel(fav.endLabel);
+                          void loadRealRouteFor(fav.start, fav.end, fav.startLabel, fav.endLabel);
                         }}
                       >
                         {fav.name}
@@ -784,6 +825,22 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
 
       <section className="setup-map-stage">
         <div className="map-overlay-toolbar">
+          {loadingRoute && (
+            <span
+              className="stat-chip"
+              style={{ background: '#0e5bb5', color: '#fff', boxShadow: 'var(--shadow-md)' }}
+            >
+              実在の道路ルートを検索中...
+            </span>
+          )}
+          {!loadingRoute && route.source !== 'osm' && (
+            <span
+              className="stat-chip"
+              style={{ background: 'rgba(255,255,255,0.95)', border: '1px solid var(--border-subtle)' }}
+            >
+              サンプル模擬コース（出発地・目的地を指定すると実道路ルートへ自動切替）
+            </span>
+          )}
           <button
             type="button"
             className={`btn btn-sm ${mapLayer === 'gsi' ? 'btn-primary' : 'btn-secondary'}`}

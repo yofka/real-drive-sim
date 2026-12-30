@@ -261,6 +261,12 @@ export interface VehicleState {
 
 export type AgentKind = 'parked_car' | 'parked_truck' | 'cyclist' | 'pedestrian' | 'student' | 'oncoming_car' | 'lead_car';
 
+export type PedestrianIntent =
+  | 'assertive_cross'
+  | 'hesitate_yield'
+  | 'hesitate_then_go'
+  | 'wait_for_stop';
+
 export type AgentBehaviorState =
   | 'parked'
   | 'cruising'
@@ -268,6 +274,10 @@ export type AgentBehaviorState =
   | 'waiting_crosswalk'
   | 'crossing'
   | 'darting_out'
+  | 'hesitating'
+  | 'retreating'
+  | 'yielded_to_car'
+  | 'resuming_cross'
   | 'yielding'
   | 'braking_hard'
   | 'stopped_for_signal'
@@ -288,6 +298,8 @@ export interface TrafficAgent {
   height: number;
   color: string;
   state: AgentBehaviorState;
+  pedIntent?: PedestrianIntent;
+  homeD?: number;
   hazardLights: boolean;
   brakeLights: boolean;
   blinker: 'none' | 'left' | 'right';

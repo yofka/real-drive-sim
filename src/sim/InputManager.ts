@@ -104,8 +104,15 @@ export function saveWheelCalibration(cal: WheelCalibration): void {
 export type InputAction =
   | 'leftBlinker'
   | 'rightBlinker'
+  | 'cancelBlinker'
   | 'hazard'
   | 'shiftToggle'
+  | 'shiftP'
+  | 'shiftR'
+  | 'shiftN'
+  | 'shiftD'
+  | 'shiftUp'
+  | 'shiftDown'
   | 'cameraToggle'
   | 'parkingBrake'
   | 'headlights'
@@ -125,11 +132,17 @@ export class InputManager {
   private keys = new Set<string>();
   private prevWheelButtons = new Map<number, boolean>();
   private smoothKbSteer = 0;
+  private kbSteerHoldSec = 0;
+  private trackpadSteer = 0;
+  private trackpadDragging = false;
+  private trackpadActive = false;
   private smoothKbThrottle = 0;
   private smoothKbBrake = 0;
   private onAction: (action: InputAction) => void;
   private keyDownHandler: (e: KeyboardEvent) => void;
   private keyUpHandler: (e: KeyboardEvent) => void;
+  private wheelHandler: (e: WheelEvent) => void;
+  private wheelTarget: HTMLElement | null = null;
 
   constructor(calibration: WheelCalibration, onAction: (action: InputAction) => void) {
     this.calibration = { ...calibration };
@@ -142,10 +155,26 @@ export class InputManager {
       this.keys.add(code);
 
       if (wasDown) return;
-      if (code === 'KeyQ') this.onAction('leftBlinker');
-      else if (code === 'KeyE') this.onAction('rightBlinker');
+      // Blinkers (Q/E or ,/. + H hazard + O cancel)
+      if (code === 'KeyQ' || code === 'Comma') this.onAction('leftBlinker');
+      else if (code === 'KeyE' || code === 'Period') this.onAction('rightBlinker');
+      else if (code === 'KeyO') this.onAction('cancelBlinker');
       else if (code === 'KeyH') this.onAction('hazard');
+      // Direct AT gears (1:P, 2:R, 3:N, 4:D) + [/] step + G cycle
+      else if (code === 'Digit1') this.onAction('shiftP');
+      else if (code === 'Digit2') this.onAction('shiftR');
+      else if (code === 'Digit3') this.onAction('shiftN');
+      else if (code === 'Digit4') this.onAction('shiftD');
+      else if (code === 'BracketLeft') this.onAction('shiftDown');
+      else if (code === 'BracketRight') this.onAction('shiftUp');
       else if (code === 'KeyG') this.onAction('shiftToggle');
+      // Center trackpad steering instantly
+      else if (code === 'KeyX') {
+        this.trackpadSteer = 0;
+        this.trackpadActive = false;
+        this.smoothKbSteer = 0;
+      }
+      // Vehicle controls
       else if (code === 'KeyV') this.onAction('cameraToggle');
       else if (code === 'KeyP') this.onAction('parkingBrake');
       else if (code === 'KeyL') this.onAction('headlights');
@@ -157,21 +186,60 @@ export class InputManager {
     this.keyUpHandler = (e: KeyboardEvent) => {
       this.keys.delete(e.code);
     };
+
+    // Two-finger horizontal trackpad swipe for smooth fine steering
+    this.wheelHandler = (e: WheelEvent) => {
+      // Only capture horizontal trackpad swipes over the 3D driving surface
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 0.4 && Math.abs(e.deltaX) > 0.5) {
+        e.preventDefault();
+        const fineScale = e.shiftKey ? 0.0009 : 0.0022;
+        this.nudgeTrackpadSteer(e.deltaX * fineScale);
+      }
+    };
   }
 
-  attach(): void {
+  attach(wheelTarget?: HTMLElement): void {
     window.addEventListener('keydown', this.keyDownHandler);
     window.addEventListener('keyup', this.keyUpHandler);
+    if (wheelTarget) {
+      this.wheelTarget = wheelTarget;
+      wheelTarget.addEventListener('wheel', this.wheelHandler, { passive: false });
+    }
   }
 
   detach(): void {
     window.removeEventListener('keydown', this.keyDownHandler);
     window.removeEventListener('keyup', this.keyUpHandler);
+    if (this.wheelTarget) {
+      this.wheelTarget.removeEventListener('wheel', this.wheelHandler);
+      this.wheelTarget = null;
+    }
     this.keys.clear();
   }
 
   setCalibration(calibration: WheelCalibration): void {
     this.calibration = { ...calibration };
+  }
+
+  /**
+   * Set exact analog steering value (-1..+1) from HUD steering slider or trackpad drag.
+   */
+  setTrackpadSteer(value: number, dragging = false): void {
+    this.trackpadSteer = Math.max(-1, Math.min(1, value));
+    this.trackpadDragging = dragging;
+    this.trackpadActive = true;
+  }
+
+  nudgeTrackpadSteer(delta: number): void {
+    this.trackpadSteer = Math.max(-1, Math.min(1, this.trackpadSteer + delta));
+    this.trackpadActive = true;
+  }
+
+  centerTrackpadSteer(): void {
+    this.trackpadSteer = 0;
+    this.trackpadDragging = false;
+    this.trackpadActive = false;
+    this.smoothKbSteer = 0;
   }
 
   private getActiveGamepad(): Gamepad | null {
@@ -183,7 +251,7 @@ export class InputManager {
     return null;
   }
 
-  poll(dt: number): ControlInputState {
+  poll(dt: number, vehicleSpeedMs = 0): ControlInputState {
     const pad = this.getActiveGamepad();
 
     // Keyboard steering / pedals
@@ -191,19 +259,46 @@ export class InputManager {
     const kbRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
     const kbAccel = this.keys.has('KeyW') || this.keys.has('ArrowUp');
     const kbBrake = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.keys.has('Space');
+    const kbFine = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     const kbLookLeft = this.keys.has('KeyZ');
     const kbLookRight = this.keys.has('KeyC');
     const kbHorn = this.keys.has('KeyF');
 
-    const targetKbSteer = (kbRight ? 1 : 0) - (kbLeft ? 1 : 0);
-    const steerRate = targetKbSteer !== 0 ? 3.2 : 5.2;
-    this.smoothKbSteer += (targetKbSteer - this.smoothKbSteer) * Math.min(1, dt * steerRate);
-    if (Math.abs(this.smoothKbSteer) < 0.005 && targetKbSteer === 0) this.smoothKbSteer = 0;
+    const kbDir = (kbRight ? 1 : 0) - (kbLeft ? 1 : 0);
+    if (kbDir !== 0) {
+      // Progressive precision steering: slow initial movement for micro lane adjustments,
+      // ramping smoothly for full 90-degree turns; Shift holds ultra-fine 35% speed!
+      this.kbSteerHoldSec = Math.min(1.2, this.kbSteerHoldSec + dt);
+      const baseRate = kbFine ? 0.34 : 0.78 + this.kbSteerHoldSec * 1.45;
+      if (this.trackpadActive) {
+        this.smoothKbSteer = this.trackpadSteer;
+        this.trackpadActive = false;
+        this.trackpadSteer = 0;
+      }
+      this.smoothKbSteer = Math.max(-1, Math.min(1, this.smoothKbSteer + kbDir * baseRate * dt));
+    } else {
+      this.kbSteerHoldSec = 0;
+      // Smooth self-centering return when keyboard steer released
+      const returnRate = kbFine ? 1.8 : 4.2;
+      this.smoothKbSteer += (0 - this.smoothKbSteer) * Math.min(1, dt * returnRate);
+      if (Math.abs(this.smoothKbSteer) < 0.004) this.smoothKbSteer = 0;
+    }
 
-    const targetKbThrottle = kbAccel ? 0.65 : 0;
-    this.smoothKbThrottle += (targetKbThrottle - this.smoothKbThrottle) * Math.min(1, dt * 6);
-    const targetKbBrake = kbBrake ? 0.85 : 0;
-    this.smoothKbBrake += (targetKbBrake - this.smoothKbBrake) * Math.min(1, dt * 9);
+    // Trackpad steering gentle realistic caster self-centering when moving & not dragging
+    if (this.trackpadActive && !this.trackpadDragging) {
+      const speedAbs = Math.abs(vehicleSpeedMs);
+      if (speedAbs > 1.2) {
+        const casterDecay = Math.min(0.65, speedAbs * 0.055);
+        this.trackpadSteer += (0 - this.trackpadSteer) * Math.min(1, dt * casterDecay);
+        if (Math.abs(this.trackpadSteer) < 0.005) this.trackpadSteer = 0;
+      }
+    }
+
+    // Progressive gentle throttle/brake (Shift+W = slow crawl for narrow streets & parking)
+    const targetKbThrottle = kbAccel ? (kbFine ? 0.28 : 0.65) : 0;
+    this.smoothKbThrottle += (targetKbThrottle - this.smoothKbThrottle) * Math.min(1, dt * 5.2);
+    const targetKbBrake = kbBrake ? (kbFine ? 0.42 : 0.85) : 0;
+    this.smoothKbBrake += (targetKbBrake - this.smoothKbBrake) * Math.min(1, dt * 8.5);
 
     let lookOffset = (kbLookRight ? 1 : 0) - (kbLookLeft ? 1 : 0);
     let horn = kbHorn;
@@ -264,8 +359,8 @@ export class InputManager {
         }
       }
 
-      // Allow keyboard override while wheel is plugged in (convenient for testing)
-      const kbActive = kbLeft || kbRight || kbAccel || kbBrake;
+      // Allow keyboard/trackpad override while wheel is plugged in
+      const kbActive = kbLeft || kbRight || kbAccel || kbBrake || this.trackpadActive;
       if (!kbActive) {
         return {
           steer,
@@ -279,8 +374,10 @@ export class InputManager {
       }
     }
 
+    const finalSteer = this.trackpadActive ? this.trackpadSteer : this.smoothKbSteer;
+
     return {
-      steer: this.smoothKbSteer,
+      steer: finalSteer,
       throttle: this.smoothKbThrottle,
       brake: this.smoothKbBrake,
       lookOffset,
@@ -290,3 +387,4 @@ export class InputManager {
     };
   }
 }
+
