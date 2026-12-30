@@ -592,8 +592,8 @@ export class CockpitAndMirrors {
   }
 
   /**
-   * Screen-space anchor of the steering wheel center so the speedometer & shift readout
-   * can be rendered cleanly inside the wheel rim in cockpit view.
+   * Screen-space anchor of the steering wheel top rim so the speed limit sign, speedometer & shift
+   * pod can sit directly above the wheel rim in cockpit view.
    */
   public getSteeringWheelAnchor(
     camera: THREE.PerspectiveCamera,
@@ -603,14 +603,15 @@ export class CockpitAndMirrors {
   ): { x: number; y: number; scale: number; visible: boolean } {
     if (viewMode !== 'cockpit') return { x: 0, y: 0, scale: 1, visible: false };
     const driverX = Math.min(0.4, this.spec.width * 0.23);
-    const local = new THREE.Vector3(driverX, this.spec.eyeHeight - 0.3, -0.34);
+    // Wheel hub is at eyeHeight - 0.28, radius is 0.175 -> top rim sits around eyeHeight - 0.085
+    const local = new THREE.Vector3(driverX, this.spec.eyeHeight - 0.085, -0.34);
     this.vehicleGroup.updateMatrixWorld(true);
     const world = this.vehicleGroup.localToWorld(local);
     const ndc = world.clone().project(camera);
     const x = (ndc.x * 0.5 + 0.5) * widthPx;
     const y = (-ndc.y * 0.5 + 0.5) * heightPx;
-    const visible = ndc.z < 1 && ndc.x > -0.95 && ndc.x < 1.0 && ndc.y > -1.05 && ndc.y < 0.9 && this.glanceVis < 0.35;
-    const scale = Math.max(0.72, Math.min(1.0, 1.0 - this.zoomVis * 0.28));
+    const visible = ndc.z < 1 && ndc.x > -0.95 && ndc.x < 1.0 && ndc.y > -1.05 && ndc.y < 1.0 && this.glanceVis < 0.35;
+    const scale = Math.max(0.76, Math.min(1.0, 1.0 - this.zoomVis * 0.24));
     return { x, y, scale, visible };
   }
 

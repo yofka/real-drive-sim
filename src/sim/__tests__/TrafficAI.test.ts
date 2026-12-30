@@ -210,4 +210,62 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(sawResuming).toBe(true);
     expect(pResume.d).toBeGreaterThan(2.5);
   });
+
+  it('yields oncoming cars smoothly when player overtakes a parked vehicle or swings toward center', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const parked: TrafficAgent = {
+      id: 'parked_test',
+      kind: 'parked_car',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 150,
+      d: -2.4,
+      speed: 0,
+      targetSpeed: 0,
+      width: 1.62,
+      length: 4.15,
+      height: 1.52,
+      color: '#fff',
+      state: 'parked',
+      hazardLights: true,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const oncoming: TrafficAgent = {
+      id: 'onc_overtake',
+      kind: 'oncoming_car',
+      x: 0,
+      z: 0,
+      heading: Math.PI,
+      s: 185,
+      d: 1.4,
+      speed: 8.5,
+      targetSpeed: 8.5,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#334155',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [parked, oncoming];
+
+    let sawBrakeLights = false;
+    for (let i = 0; i < 20; i++) {
+      traffic.step(0.05, i * 0.05, makePlayer(142, -0.5, 6.0));
+      if (oncoming.brakeLights) sawBrakeLights = true;
+    }
+    expect(oncoming.state).toBe('yielding');
+    expect(oncoming.speed).toBeLessThan(5.0);
+    expect(sawBrakeLights).toBe(true);
+  });
 });

@@ -178,7 +178,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     [applyNaviDockStyle],
   );
 
-  // Position the speedometer & shift readout directly inside the 3D steering wheel in cockpit view
+  // Position the speed limit, speedometer & shift readout directly above the 3D steering wheel in cockpit view
   const handleWheelAnchor = useCallback(
     (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
       const el = wheelClusterRef.current;
@@ -187,11 +187,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       const host = el.parentElement;
       const W = host?.clientWidth ?? window.innerWidth;
       const H = host?.clientHeight ?? window.innerHeight;
-      const x = Math.max(160, Math.min(W - 160, a.x));
-      const y = Math.max(180, Math.min(H - 84, a.y + 52));
+      const x = Math.max(170, Math.min(W - 170, a.x));
+      const y = Math.max(90, Math.min(H - 120, a.y - 8));
       el.style.left = `${x.toFixed(1)}px`;
       el.style.top = `${y.toFixed(1)}px`;
-      el.style.transform = `translate(-50%, -50%) scale(${a.scale.toFixed(3)})`;
+      el.style.transform = `translate(-50%, -100%) scale(${a.scale.toFixed(3)})`;
       el.style.opacity = a.visible ? '1' : '0';
       el.style.pointerEvents = a.visible ? '' : 'none';
     },

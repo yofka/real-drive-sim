@@ -218,9 +218,11 @@ export class TrafficSimulation {
 
     if (slot.kind === 'parked_truck' || slot.kind === 'parked_car') {
       const isTruck = slot.kind === 'parked_truck';
-      const width = isTruck ? 1.95 : 1.72;
-      const length = isTruck ? 5.2 : 4.25;
-      const d = -halfRoad + width / 2 + 0.12;
+      const width = isTruck ? 1.82 : 1.62;
+      const length = isTruck ? 5.0 : 4.15;
+      // Tuck firmly left of the left-lane midpoint (-halfRoad * 0.5) so the right half stays clear for passing
+      const maxRightEdge = -halfRoad * 0.52;
+      const d = maxRightEdge - width / 2;
       const world = frenetToWorld(this.route.samples, slot.s, d);
       this.agents.push({
         id: slot.id,
@@ -568,11 +570,29 @@ export class TrafficSimulation {
       const isNarrow = sample.roadWidth < 5.7;
       const playerPulledLeft = player.d < -halfRoad + 1.4;
       const playerSlowed = Math.abs(player.speed) * 3.6 < 16;
+      const playerPassingParked = parkedVehicles.some(
+        (p) =>
+          p.s > player.s - 10 &&
+          p.s < agent.s + 6 &&
+          Math.abs(p.s - player.s) < 34,
+      );
+      const playerOutTowardCenter = player.d > -halfRoad * 0.44;
 
       let desiredSpeed = agent.targetSpeed;
       let desiredD = Math.max(1.0, halfRoad * 0.52);
 
-      if (isNarrow && ds > 0 && ds < 42) {
+      if (ds > 0 && ds < 56 && (playerPassingParked || playerOutTowardCenter)) {
+        // Polite Japanese yielding when player passes a parked vehicle or swings toward center
+        desiredD = Math.min(halfRoad - agent.width / 2 - 0.1, Math.max(desiredD, halfRoad * 0.65));
+        agent.state = 'yielding';
+        if (playerOutTowardCenter && ds < 26) {
+          desiredSpeed = ds < 17 ? 0 : 1.6;
+        } else if (playerPassingParked && ds < 48) {
+          desiredSpeed = Math.min(desiredSpeed, ds < 28 ? 2.6 : 4.2);
+        } else {
+          desiredSpeed = Math.min(desiredSpeed, 4.5);
+        }
+      } else if (isNarrow && ds > 0 && ds < 42) {
         desiredD = halfRoad - agent.width / 2 - 0.12;
         if (playerPulledLeft && playerSlowed) {
           // Cooperative Japanese narrow-street passing!
@@ -588,8 +608,8 @@ export class TrafficSimulation {
         agent.state = 'cruising';
       }
 
-      const accel = desiredSpeed < agent.speed ? 6.5 : 2.5;
-      agent.brakeLights = desiredSpeed < agent.speed - 0.8;
+      const accel = desiredSpeed < agent.speed ? 7.0 : 2.5;
+      agent.brakeLights = desiredSpeed < agent.speed - 0.6 || desiredSpeed === 0;
       if (Math.abs(desiredSpeed - agent.speed) <= accel * dt) {
         agent.speed = desiredSpeed;
       } else {
