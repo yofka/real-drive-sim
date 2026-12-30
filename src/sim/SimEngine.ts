@@ -15,6 +15,7 @@ import { sampleRouteAtS } from '../services/geoProjection';
 import { AIInstructor, type CoachMessage } from './AIInstructor';
 import { createAgentVisual, type AgentVisual } from './AgentMeshFactory';
 import { CarNavVoice, type CarNavGuidance } from './CarNavVoice';
+import { SoundEffects } from './SoundEffects';
 import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
 import { InputManager, type InputAction } from './InputManager';
 import { ReplayRecorder } from './ReplayRecorder';
@@ -95,6 +96,7 @@ export class SimEngine {
   private rules: RuleEngine;
   private instructor: AIInstructor;
   private carNav: CarNavVoice;
+  private soundEffects = new SoundEffects();
   private latestNavGuidance: CarNavGuidance;
 
   private agentVisuals = new Map<string, AgentVisual>();
@@ -403,6 +405,12 @@ export class SimEngine {
       }
     }
 
+    // In-cabin audio feedback: blinker relay tick-tock & dual-tone car horn
+    const blinkerActive = !this.paused && this.physics.state.blinker !== 'none';
+    const blinkOn = Math.floor(this.simTimeSec * 2.4) % 2 === 0;
+    this.soundEffects.updateBlinker(blinkerActive, blinkOn);
+    this.soundEffects.updateHorn(!this.paused && input.horn);
+
     // Sync Cockpit + Main Camera
     this.cockpit.sync(
       dt,
@@ -535,6 +543,7 @@ export class SimEngine {
     this.resizeObserver.disconnect();
     this.inputManager.detach();
     this.instructor.stop();
+    this.soundEffects.dispose();
     this.cockpit.dispose();
     this.renderer.dispose();
     this.container.innerHTML = '';

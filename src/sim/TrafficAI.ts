@@ -37,6 +37,7 @@ interface SpawnSlot {
   spawned: boolean;
   featureId?: string;
   dartOut?: boolean;
+  side?: -1 | 1; // -1 = left (player lane side), +1 = right (opposite lane side)
 }
 
 export class TrafficSimulation {
@@ -61,19 +62,21 @@ export class TrafficSimulation {
     const trafficFactor = this.config.trafficDensity / 100;
     const hazardFactor = this.config.hazardFrequency / 100;
 
-    // 1. Place waiting pedestrians at crosswalk features
+    // 1. Place waiting pedestrians at crosswalk features (randomly from LEFT or OPPOSITE RIGHT side!)
     for (let i = 0; i < this.route.features.length; i++) {
       const f = this.route.features[i];
       if (f.s < startS + 35 || f.s > endS - 20) continue;
       if (f.kind === 'crosswalk' && pedFactor > 0.08) {
         if (hashSeed(i * 31 + 7) < Math.min(0.95, 0.35 + pedFactor * 0.65)) {
           const sample = sampleRouteAtS(this.route.samples, f.s);
+          const fromRight: -1 | 1 = hashSeed(i * 43 + 13) < 0.45 ? 1 : -1;
           this.slots.push({
             id: `slot_xwalk_${i}`,
             s: f.s,
             kind: sample.category === 'school_zone' ? 'student' : 'pedestrian',
             spawned: false,
             featureId: f.id,
+            side: fromRight,
           });
         }
       }
@@ -85,11 +88,12 @@ export class TrafficSimulation {
           kind: 'cyclist',
           spawned: false,
           featureId: f.id,
+          side: -1,
         });
       }
     }
 
-    // 2. Plan parked trucks/cars + trailing cyclists (to trigger realistic swerve-around-parked!)
+    // 2. Plan parked trucks/cars (both left side & occasional opposite right side) + cyclists
     const stepMeters = Math.max(95, 220 - Math.round((trafficFactor + hazardFactor) * 65));
     let slotIdx = 0;
     for (let s = startS + 85; s < endS - 75; s += stepMeters) {
@@ -109,20 +113,25 @@ export class TrafficSimulation {
 
       if (r < parkedChance && trafficFactor > 0.05) {
         const isTruck = sample.category === 'shopping' ? r < parkedChance * 0.55 : r < parkedChance * 0.35;
+        // ~30% of parked vehicles on wider roads sit on the opposite (right) side so oncoming cars dodge them!
+        const side: -1 | 1 =
+          sample.roadWidth >= 6.2 && hashSeed(slotIdx * 67 + 23) < 0.32 ? 1 : -1;
         this.slots.push({
           id: `slot_parked_${slotIdx}`,
           s,
           kind: isTruck ? 'parked_truck' : 'parked_car',
           spawned: false,
+          side,
         });
 
-        // Pair a cyclist approaching the parked vehicle so the cyclist swerves right!
+        // Pair a cyclist approaching the parked vehicle so the cyclist swerves around it!
         if (pedFactor > 0.15 && hashSeed(slotIdx * 53 + 11) < 0.35 + hazardFactor * 0.55) {
           this.slots.push({
             id: `slot_swerve_cyc_${slotIdx}`,
-            s: Math.max(startS + 25, s - 34),
+            s: side < 0 ? Math.max(startS + 25, s - 34) : Math.min(endS - 25, s + 34),
             kind: 'cyclist',
             spawned: false,
+            side,
           });
         }
 
@@ -134,22 +143,55 @@ export class TrafficSimulation {
         ) {
           this.slots.push({
             id: `slot_dart_ped_${slotIdx}`,
-            s: s + 4.5,
+            s: side < 0 ? s + 4.5 : s - 4.5,
             kind: sample.category === 'school_zone' ? 'student' : 'pedestrian',
             spawned: false,
             dartOut: true,
+            side,
           });
         }
       } else if (pedFactor > 0.12 && hashSeed(slotIdx * 131) < 0.4 + pedFactor * 0.45) {
-        // Standalone cyclist or shoulder pedestrian/student
+        // Standalone cyclist or shoulder pedestrian/student (left or opposite right side)
         const isCyclist = hashSeed(slotIdx * 41) < 0.52;
+        const side: -1 | 1 = hashSeed(slotIdx * 59 + 5) < 0.35 ? 1 : -1;
         this.slots.push({
           id: `slot_vuln_${slotIdx}`,
           s,
           kind: isCyclist ? 'cyclist' : sample.category === 'school_zone' ? 'student' : 'pedestrian',
           spawned: false,
+          side,
         });
       }
+    }
+
+    // 3. Guarantee at least ONE intersection left-side bicycle dart-out event per drive!
+    if (endS - startS >= 100) {
+      const candidates = this.route.features.filter(
+        (f) =>
+          f.s >= startS + 45 &&
+          f.s <= endS - 30 &&
+          (f.kind === 'stop_sign' ||
+            f.kind === 'traffic_signal' ||
+            f.kind === 'crosswalk' ||
+            f.kind === 'turn_left' ||
+            f.kind === 'turn_right'),
+      );
+      const chosen =
+        candidates.length > 0
+          ? candidates[Math.floor(Math.random() * candidates.length)]
+          : null;
+      const dartS = chosen
+        ? chosen.s
+        : startS + Math.min(endS - startS - 35, Math.max(55, (endS - startS) * 0.42));
+      this.slots.push({
+        id: 'slot_dart_cyc_guaranteed',
+        s: dartS,
+        kind: 'cyclist',
+        spawned: false,
+        dartOut: true,
+        side: -1,
+        featureId: chosen?.id,
+      });
     }
   }
 
@@ -216,20 +258,22 @@ export class TrafficSimulation {
     const sample = sampleRouteAtS(this.route.samples, slot.s);
     const halfRoad = sample.roadWidth / 2;
 
+    const side = slot.side ?? -1;
+
     if (slot.kind === 'parked_truck' || slot.kind === 'parked_car') {
       const isTruck = slot.kind === 'parked_truck';
       const width = isTruck ? 1.82 : 1.62;
       const length = isTruck ? 5.0 : 4.15;
-      // Tuck firmly left of the left-lane midpoint (-halfRoad * 0.5) so the right half stays clear for passing
-      const maxRightEdge = -halfRoad * 0.52;
-      const d = maxRightEdge - width / 2;
+      // Tuck firmly left of left-lane midpoint (or right of right-lane midpoint for opposite side)
+      const edgeOffset = halfRoad * 0.52 + width / 2;
+      const d = side < 0 ? -edgeOffset : edgeOffset;
       const world = frenetToWorld(this.route.samples, slot.s, d);
       this.agents.push({
         id: slot.id,
         kind: slot.kind,
         x: world.x,
         z: world.z,
-        heading: world.heading,
+        heading: side < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
         s: slot.s,
         d,
         speed: 0,
@@ -250,14 +294,45 @@ export class TrafficSimulation {
     }
 
     if (slot.kind === 'cyclist') {
-      const d = -halfRoad + 0.62;
+      if (slot.dartOut) {
+        // Intersection left-side bicycle dart-out: waits just off left curb and dashes straight across!
+        const startD = -halfRoad - 2.4;
+        const world = frenetToWorld(this.route.samples, slot.s, startD);
+        this.agents.push({
+          id: slot.id,
+          kind: 'cyclist',
+          x: world.x,
+          z: world.z,
+          heading: normalizeAngle(world.heading + Math.PI / 2),
+          s: slot.s,
+          d: startD,
+          speed: 0,
+          targetSpeed: 4.5, // ~16 km/h dash across intersection
+          width: 0.65,
+          length: 1.75,
+          height: 1.62,
+          color: '#dc2626',
+          state: 'darting_out',
+          homeD: startD,
+          crossDirection: 1,
+          hazardLights: false,
+          brakeLights: false,
+          blinker: 'none',
+          waitTimer: 0,
+          resolved: false,
+          honked: false,
+        });
+        return;
+      }
+
+      const d = side < 0 ? -halfRoad + 0.62 : halfRoad - 0.62;
       const world = frenetToWorld(this.route.samples, slot.s, d);
       this.agents.push({
         id: slot.id,
         kind: 'cyclist',
         x: world.x,
         z: world.z,
-        heading: world.heading,
+        heading: side < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
         s: slot.s,
         d,
         speed: 4.1, // ~15 km/h
@@ -267,6 +342,7 @@ export class TrafficSimulation {
         height: 1.62,
         color: JACKET_COLORS[Math.floor(hashSeed(slot.s * 3) * JACKET_COLORS.length)],
         state: 'cruising',
+        crossDirection: side < 0 ? 1 : -1,
         hazardLights: false,
         brakeLights: false,
         blinker: 'none',
@@ -277,14 +353,15 @@ export class TrafficSimulation {
       return;
     }
 
-    // Pedestrian / student with randomized realistic crossing & dart-out psychology!
+    // Pedestrian / student with randomized realistic crossing & dart-out psychology (from left OR opposite right!)
     const isCrosswalk = Boolean(slot.featureId);
     const isDartOut = Boolean(slot.dartOut);
+    const crossDir: 1 | -1 = side > 0 ? -1 : 1;
     const startD = isCrosswalk
-      ? -halfRoad - 0.55
+      ? side * (halfRoad + 0.55)
       : isDartOut
-        ? -halfRoad + 0.35
-        : -halfRoad - 0.45;
+        ? side * (halfRoad - 0.35)
+        : side * (halfRoad + 0.45);
     const world = frenetToWorld(this.route.samples, slot.s, startD);
 
     const roll = Math.random();
@@ -305,7 +382,10 @@ export class TrafficSimulation {
       kind: slot.kind,
       x: world.x,
       z: world.z,
-      heading: isCrosswalk || isDartOut ? normalizeAngle(world.heading + Math.PI / 2) : world.heading,
+      heading:
+        isCrosswalk || isDartOut
+          ? normalizeAngle(world.heading + (crossDir > 0 ? Math.PI / 2 : -Math.PI / 2))
+          : world.heading,
       s: slot.s,
       d: startD,
       speed: isCrosswalk || isDartOut ? 0 : 1.25,
@@ -320,7 +400,7 @@ export class TrafficSimulation {
       hazardLights: false,
       brakeLights: false,
       blinker: 'none',
-      crossDirection: 1,
+      crossDirection: crossDir,
       waitTimer: 0,
       resolved: false,
       honked: false,
@@ -405,20 +485,60 @@ export class TrafficSimulation {
     }
 
     if (agent.kind === 'cyclist') {
-      // Check if there is a parked vehicle ahead within 18m -> swerve right into carriageway!
-      const blockingParked = parkedVehicles.find(
-        (p) => p.s - agent.s > -4.5 && p.s - agent.s < 18,
-      );
-      const baseD = -halfRoad + 0.62;
-      const targetD = blockingParked ? Math.min(-0.15, blockingParked.d + blockingParked.width / 2 + 0.72) : baseD;
-      agent.state = blockingParked ? 'swerving_around_parked' : 'cruising';
+      // Guaranteed intersection left-side bicycle dart-out event!
+      if (agent.state === 'darting_out') {
+        const distAhead = agent.s - player.s;
+        const playerSpeedKmh = Math.abs(player.speed) * 3.6;
+        if (!agent.resolved && distAhead > 2.5 && distAhead < 28 && playerSpeedKmh > 5) {
+          agent.speed = agent.targetSpeed;
+          agent.d += agent.speed * dt;
+          const w = frenetToWorld(samples, agent.s, agent.d);
+          agent.x = w.x;
+          agent.z = w.z;
+          agent.heading = normalizeAngle(w.heading + Math.PI / 2);
+          if (agent.d > halfRoad + 1.8) {
+            agent.resolved = true;
+            agent.state = 'cruising';
+            agent.speed = 0;
+          }
+        }
+        return;
+      }
 
-      agent.d += (targetD - agent.d) * Math.min(1, dt * 2.8);
-      agent.s += agent.speed * dt;
-      const w = frenetToWorld(samples, agent.s, agent.d);
-      agent.x = w.x;
-      agent.z = w.z;
-      agent.heading = w.heading;
+      const cycDir = agent.crossDirection ?? 1; // +1 = left lane going +s, -1 = right lane going -s
+      if (cycDir > 0) {
+        const blockingParked = parkedVehicles.find(
+          (p) => p.d < 0 && p.s - agent.s > -4.5 && p.s - agent.s < 18,
+        );
+        const baseD = -halfRoad + 0.62;
+        const targetD = blockingParked
+          ? Math.min(-0.15, blockingParked.d + blockingParked.width / 2 + 0.72)
+          : baseD;
+        agent.state = blockingParked ? 'swerving_around_parked' : 'cruising';
+
+        agent.d += (targetD - agent.d) * Math.min(1, dt * 2.8);
+        agent.s += agent.speed * dt;
+        const w = frenetToWorld(samples, agent.s, agent.d);
+        agent.x = w.x;
+        agent.z = w.z;
+        agent.heading = w.heading;
+      } else {
+        const blockingParked = parkedVehicles.find(
+          (p) => p.d > 0 && agent.s - p.s > -4.5 && agent.s - p.s < 18,
+        );
+        const baseD = halfRoad - 0.62;
+        const targetD = blockingParked
+          ? Math.max(0.15, blockingParked.d - blockingParked.width / 2 - 0.72)
+          : baseD;
+        agent.state = blockingParked ? 'swerving_around_parked' : 'cruising';
+
+        agent.d += (targetD - agent.d) * Math.min(1, dt * 2.8);
+        agent.s = Math.max(0, agent.s - agent.speed * dt);
+        const w = frenetToWorld(samples, agent.s, agent.d);
+        agent.x = w.x;
+        agent.z = w.z;
+        agent.heading = normalizeAngle(w.heading + Math.PI);
+      }
       return;
     }
 
@@ -426,9 +546,9 @@ export class TrafficSimulation {
       const distAhead = agent.s - player.s;
       const playerSpeedKmh = Math.abs(player.speed) * 3.6;
       const intent = agent.pedIntent ?? 'wait_for_stop';
-      const homeD = agent.homeD ?? -halfRoad - 0.55;
       const dir = agent.crossDirection ?? 1;
-      const hesitateLineD = -halfRoad + 0.95; // stepped ~1m into left edge
+      const homeD = agent.homeD ?? (dir > 0 ? -halfRoad - 0.55 : halfRoad + 0.55);
+      const hesitateLineD = dir > 0 ? -halfRoad + 0.95 : halfRoad - 0.95;
 
       const syncPedWorld = (facingOffsetRad: number) => {
         const w = frenetToWorld(samples, agent.s, agent.d);
@@ -440,17 +560,14 @@ export class TrafficSimulation {
       // 1. Crosswalk waiting trigger
       if (agent.state === 'waiting_crosswalk') {
         if (intent === 'assertive_cross') {
-          // Steps out and commits to crossing as car approaches (< 36m) without waiting for full stop!
           if (distAhead > 4 && distAhead < 36) {
             agent.state = 'crossing';
           }
         } else if (intent === 'hesitate_yield' || intent === 'hesitate_then_go') {
-          // Starts stepping into crosswalk when car is within 32m, then notices car and hesitates
           if (distAhead > 5 && distAhead < 32) {
             agent.state = 'crossing';
           }
         } else {
-          // Polite wait_for_stop: crosses once car yields (< 9 km/h)
           if (distAhead > 2.5 && distAhead < 24 && playerSpeedKmh < 9.0) {
             agent.state = 'crossing';
           }
@@ -458,24 +575,24 @@ export class TrafficSimulation {
         return;
       }
 
-      // 2. Blind-spot dart-out trigger (from behind parked vehicle / wall)
+      // 2. Blind-spot dart-out trigger (from behind parked vehicle / wall on left OR opposite right)
       if (agent.state === 'darting_out') {
         if (!agent.resolved && distAhead > 5 && distAhead < 28 && playerSpeedKmh > 6) {
           agent.d += dir * 1.65 * dt;
           syncPedWorld(dir > 0 ? Math.PI / 2 : -Math.PI / 2);
 
           if (intent === 'assertive_cross') {
-            // Commits to crossing ALL the way across the road!
-            if (agent.d > halfRoad + 1.1) {
+            if (dir > 0 ? agent.d > halfRoad + 1.1 : agent.d < -halfRoad - 1.1) {
               agent.resolved = true;
               agent.state = 'cruising';
               agent.speed = 0.25;
             }
-          } else if (agent.d >= -halfRoad + 1.35) {
-            // Peeks out past the parked vehicle, sees our car, and enters hesitation!
+          } else if (
+            dir > 0 ? agent.d >= -halfRoad + 1.35 : agent.d <= halfRoad - 1.35
+          ) {
             agent.state = 'hesitating';
             agent.waitTimer = 0;
-            syncPedWorld(Math.PI); // turns to face approaching car
+            syncPedWorld(Math.PI);
           }
         }
         return;
@@ -486,14 +603,15 @@ export class TrafficSimulation {
         agent.d += dir * 1.48 * dt;
         syncPedWorld(dir > 0 ? Math.PI / 2 : -Math.PI / 2);
 
+        const pastHesitate =
+          dir > 0 ? agent.d >= hesitateLineD : agent.d <= hesitateLineD;
         if (
           (intent === 'hesitate_yield' || intent === 'hesitate_then_go') &&
           !agent.resolved &&
-          agent.d >= hesitateLineD &&
+          pastHesitate &&
           distAhead > 4 &&
           distAhead < 28
         ) {
-          // Notices our approaching car right after stepping off curb -> pauses & looks at us!
           agent.state = 'hesitating';
           agent.waitTimer = 0;
           syncPedWorld(Math.PI);
@@ -511,16 +629,13 @@ export class TrafficSimulation {
       // 4. Hesitating (looking at player car, deciding whether to retreat or resume crossing!)
       if (agent.state === 'hesitating') {
         agent.waitTimer += dt;
-        syncPedWorld(Math.PI); // faces approaching car
+        syncPedWorld(Math.PI);
 
         if (intent === 'hesitate_yield') {
-          // After ~0.95s hesitation (or if car keeps coming fast), politely retreats back to curb
           if (agent.waitTimer >= 0.95 || (distAhead < 11 && playerSpeedKmh > 18)) {
             agent.state = 'retreating';
           }
         } else {
-          // hesitate_then_go: if player slows down (< 18 km/h) OR after ~1.05s thinking car is yielding,
-          // suddenly resumes crossing briskly all the way across!
           if ((playerSpeedKmh < 18 && agent.waitTimer >= 0.45) || agent.waitTimer >= 1.1) {
             agent.state = 'resuming_cross';
           }
@@ -532,7 +647,8 @@ export class TrafficSimulation {
       if (agent.state === 'retreating') {
         agent.d -= dir * 1.25 * dt;
         syncPedWorld(dir > 0 ? -Math.PI / 2 : Math.PI / 2);
-        if (agent.d <= homeD) {
+        const reachedHome = dir > 0 ? agent.d <= homeD : agent.d >= homeD;
+        if (reachedHome) {
           agent.d = homeD;
           agent.state = 'yielded_to_car';
           agent.resolved = true;
@@ -572,16 +688,34 @@ export class TrafficSimulation {
       const playerSlowed = Math.abs(player.speed) * 3.6 < 16;
       const playerPassingParked = parkedVehicles.some(
         (p) =>
+          p.d < 0 &&
           p.s > player.s - 10 &&
           p.s < agent.s + 6 &&
           Math.abs(p.s - player.s) < 34,
       );
       const playerOutTowardCenter = player.d > -halfRoad * 0.44;
 
+      // Oncoming car ALSO detects & swerves around parked cars or cyclists on its own (right) side!
+      const oncomingObstacle = this.agents.find((o) => {
+        if (o.id === agent.id || o.d <= 0) return false;
+        if (o.kind !== 'parked_car' && o.kind !== 'parked_truck' && o.kind !== 'cyclist') return false;
+        const aheadForOncoming = agent.s - o.s;
+        return aheadForOncoming > -3.5 && aheadForOncoming < 26;
+      });
+
       let desiredSpeed = agent.targetSpeed;
       let desiredD = Math.max(1.0, halfRoad * 0.52);
 
-      if (ds > 0 && ds < 56 && (playerPassingParked || playerOutTowardCenter)) {
+      if (oncomingObstacle) {
+        const clearD = oncomingObstacle.d - oncomingObstacle.width / 2 - agent.width / 2 - 0.55;
+        desiredD = Math.max(-0.25, Math.min(desiredD, clearD));
+        desiredSpeed = Math.min(desiredSpeed, 4.4);
+        agent.state = 'yielding';
+        // If player is right alongside while oncoming wants to swing wide, oncoming slows/stops cooperatively
+        if (ds > -4 && ds < 22 && player.d > -halfRoad * 0.65) {
+          desiredSpeed = ds < 14 ? 0 : 1.8;
+        }
+      } else if (ds > 0 && ds < 56 && (playerPassingParked || playerOutTowardCenter)) {
         // Polite Japanese yielding when player passes a parked vehicle or swings toward center
         desiredD = Math.min(halfRoad - agent.width / 2 - 0.1, Math.max(desiredD, halfRoad * 0.65));
         agent.state = 'yielding';
@@ -595,11 +729,9 @@ export class TrafficSimulation {
       } else if (isNarrow && ds > 0 && ds < 42) {
         desiredD = halfRoad - agent.width / 2 - 0.12;
         if (playerPulledLeft && playerSlowed) {
-          // Cooperative Japanese narrow-street passing!
           agent.state = 'yielding';
-          desiredSpeed = Math.min(desiredSpeed, 4.2); // slow cautious crawl ~15km/h
+          desiredSpeed = Math.min(desiredSpeed, 4.2);
         } else if (ds < 18 && player.d > -halfRoad + 1.55) {
-          // Player didn't yield -> oncoming car brakes hard & honks!
           agent.state = 'braking_hard';
           desiredSpeed = 0;
           agent.honked = true;

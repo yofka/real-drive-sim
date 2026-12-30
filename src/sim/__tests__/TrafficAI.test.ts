@@ -268,4 +268,118 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(oncoming.speed).toBeLessThan(5.0);
     expect(sawBrakeLights).toBe(true);
   });
+
+  it('causes oncoming cars to swerve around parked vehicles on the opposite side', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const parkedRight: TrafficAgent = {
+      id: 'parked_right',
+      kind: 'parked_car',
+      x: 0,
+      z: 0,
+      heading: Math.PI,
+      s: 165,
+      d: 2.2,
+      speed: 0,
+      targetSpeed: 0,
+      width: 1.62,
+      length: 4.15,
+      height: 1.52,
+      color: '#ccc',
+      state: 'parked',
+      hazardLights: true,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const oncoming: TrafficAgent = {
+      id: 'onc_dodge',
+      kind: 'oncoming_car',
+      x: 0,
+      z: 0,
+      heading: Math.PI,
+      s: 185,
+      d: 1.8,
+      speed: 8.5,
+      targetSpeed: 8.5,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#334155',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [parkedRight, oncoming];
+
+    for (let i = 0; i < 20; i++) {
+      traffic.step(0.05, i * 0.05, makePlayer(90, -1.5, 6.0));
+    }
+    // Oncoming car shifts leftward toward centerline to avoid parkedRight
+    expect(oncoming.d).toBeLessThan(1.0);
+    expect(oncoming.state).toBe('yielding');
+  });
+
+  it('supports pedestrians crossing from the opposite (right) lane side', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const pedRight: TrafficAgent = {
+      id: 'ped_opp',
+      kind: 'pedestrian',
+      x: 0,
+      z: 0,
+      heading: -Math.PI / 2,
+      s: 150,
+      d: 3.1,
+      homeD: 3.1,
+      speed: 0,
+      targetSpeed: 1.45,
+      width: 0.55,
+      length: 0.55,
+      height: 1.68,
+      color: '#333',
+      state: 'waiting_crosswalk',
+      pedIntent: 'assertive_cross',
+      crossDirection: -1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [pedRight];
+
+    for (let i = 0; i < 120; i++) {
+      traffic.step(0.05, i * 0.05, makePlayer(130, -1.2, 5.5));
+    }
+    expect(pedRight.d).toBeLessThan(-2.5);
+    expect(pedRight.resolved).toBe(true);
+  });
+
+  it('guarantees at least one left-side intersection bicycle dart-out event per drive', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    // Access scheduled slots through step() progression near the segment start -> mid -> end
+    let sawDartCyclist = false;
+    let dartMovedRight = false;
+    for (let s = 20; s < route.totalLengthMeters - 20; s += 18) {
+      traffic.step(0.05, s * 0.05, makePlayer(s, -1.3, 8.0));
+      const dart = traffic.agents.find((a) => a.id === 'slot_dart_cyc_guaranteed');
+      if (dart) {
+        sawDartCyclist = true;
+        const startD = dart.d;
+        for (let k = 0; k < 25; k++) {
+          traffic.step(0.05, s * 0.05 + k * 0.05, makePlayer(dart.s - 18, -1.3, 8.0));
+        }
+        if (dart.d > startD + 1.0) dartMovedRight = true;
+        break;
+      }
+    }
+    expect(sawDartCyclist).toBe(true);
+    expect(dartMovedRight).toBe(true);
+  });
 });
