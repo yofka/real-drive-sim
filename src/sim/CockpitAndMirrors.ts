@@ -45,6 +45,7 @@ export class CockpitAndMirrors {
   private quadMat: THREE.MeshBasicMaterial;
   private mirrorFaceMats: THREE.MeshBasicMaterial[] = [];
   private wiperPhase = 0;
+  private mirrorFrameCount = 0;
 
   // Physical 3D door mirror placement (vehicle local coords) & face size
   private static readonly MIRROR_FACE_W = 0.23;
@@ -68,10 +69,13 @@ export class CockpitAndMirrors {
       new THREE.WebGLRenderTarget(w, h, {
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        stencilBuffer: false,
       });
-    this.leftTarget = makeTarget(640, 400);
-    this.centerTarget = makeTarget(768, 224);
-    this.rightTarget = makeTarget(640, 400);
+    // Crisp yet fast mirror resolutions (~3x fewer fill pixels than 640x400 / 768x224)
+    this.leftTarget = makeTarget(384, 240);
+    this.centerTarget = makeTarget(448, 132);
+    this.rightTarget = makeTarget(384, 240);
 
     this.buildCockpit(spec);
     this.buildExterior(spec);
@@ -606,11 +610,19 @@ export class CockpitAndMirrors {
     // Wheel hub is at eyeHeight - 0.28, radius is 0.175 -> top rim sits around eyeHeight - 0.085
     const local = new THREE.Vector3(driverX, this.spec.eyeHeight - 0.085, -0.34);
     this.vehicleGroup.updateMatrixWorld(true);
+    // CRITICAL: sync camera's world matrix to THIS frame so projection never lags 1 frame behind (fixes bounce & drift!)
+    camera.updateMatrixWorld(true);
     const world = this.vehicleGroup.localToWorld(local);
-    const ndc = world.clone().project(camera);
+    const ndc = world.project(camera);
     const x = (ndc.x * 0.5 + 0.5) * widthPx;
     const y = (-ndc.y * 0.5 + 0.5) * heightPx;
-    const visible = ndc.z < 1 && ndc.x > -0.95 && ndc.x < 1.0 && ndc.y > -1.05 && ndc.y < 1.0 && this.glanceVis < 0.35;
+    const visible =
+      ndc.z < 1 &&
+      ndc.x > -0.95 &&
+      ndc.x < 1.0 &&
+      ndc.y > -1.05 &&
+      ndc.y < 1.0 &&
+      this.glanceVis < 0.35;
     const scale = Math.max(0.76, Math.min(1.0, 1.0 - this.zoomVis * 0.24));
     return { x, y, scale, visible };
   }
@@ -627,10 +639,10 @@ export class CockpitAndMirrors {
   ): { x: number; y: number; scale: number; visible: boolean } {
     if (viewMode !== 'cockpit') return { x: 0, y: 0, scale: 1, visible: false };
     const local = new THREE.Vector3(0, this.spec.eyeHeight - 0.2 + 0.062, -0.56);
-    this.vehicleGroup.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
     const world = this.vehicleGroup.localToWorld(local);
     const dist = world.distanceTo(camera.position);
-    const ndc = world.clone().project(camera);
+    const ndc = world.project(camera);
     const x = (ndc.x * 0.5 + 0.5) * widthPx;
     const y = (-ndc.y * 0.5 + 0.5) * heightPx;
     const inView = ndc.z < 1 && ndc.x > -1.05 && ndc.x < 1.05 && ndc.y > -1.4 && ndc.y < 1.05;
@@ -663,8 +675,13 @@ export class CockpitAndMirrors {
       [this.centerMirrorCam, this.centerTarget, slots.center, false],
       [this.rightMirrorCam, this.rightTarget, slots.right, viewMode === 'cockpit'],
     ];
+    // Render 2 mirrors on alternating frames (smooth 40Hz+ perceived updates while dramatically cutting GPU load!)
+    this.mirrorFrameCount++;
+    const skipIdx = this.mirrorFrameCount <= 2 ? -1 : this.mirrorFrameCount % 3;
     renderer.setScissorTest(false);
-    for (const [cam, target, rect, on3D] of jobs) {
+    for (let i = 0; i < jobs.length; i++) {
+      if (i === skipIdx) continue;
+      const [cam, target, rect, on3D] = jobs[i];
       let aspect: number;
       if (on3D) aspect = faceAspect;
       else if (rect && rect.width >= 10 && rect.height >= 10) aspect = rect.width / rect.height;

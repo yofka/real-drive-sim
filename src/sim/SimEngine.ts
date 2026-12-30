@@ -125,7 +125,7 @@ export class SimEngine {
 
     // 1. Setup Three.js Renderer & Scene
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     this.renderer.autoClear = false;
     container.innerHTML = '';

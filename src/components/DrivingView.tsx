@@ -129,6 +129,14 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     [],
   );
 
+  // Style-key caches to avoid redundant DOM writes & layout reflows every animation frame
+  const lastNaviStyleKeyRef = useRef('');
+  const lastWheelStyleKeyRef = useRef('');
+  const lastMirrorRectsRef = useRef<{ ts: number; rects: { left: DOMRect | null; center: DOMRect | null; right: DOMRect | null } }>({
+    ts: 0,
+    rects: { left: null, center: null, right: null },
+  });
+
   // Position the dashboard navi (fixed readable size left of wheel in cockpit, top-left in hood/chase)
   const applyNaviDockStyle = useCallback(
     (isCockpit: boolean, visible: boolean) => {
@@ -144,24 +152,29 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           el.style.transform = '';
           el.style.opacity = '';
           el.style.pointerEvents = '';
+          lastNaviStyleKeyRef.current = 'fallback';
         }
         return;
       }
-      el.dataset.mode = 'dash';
       const host = el.parentElement;
       const W = host?.clientWidth ?? window.innerWidth;
       const H = host?.clientHeight ?? window.innerHeight;
       const saved = naviLayoutRef.current;
       const isPortrait = el.dataset.portrait === '1';
       const rect = saved ?? getDefaultCockpitNavi(W, H, isPortrait);
-      const clampedW = Math.max(190, Math.min(W - 40, rect.w));
-      const clampedH = Math.max(165, Math.min(H - 110, rect.h));
-      const clampedX = Math.max(8, Math.min(W - clampedW - 8, rect.x));
-      const clampedY = Math.max(8, Math.min(H - clampedH - 8, rect.y));
-      el.style.left = `${clampedX.toFixed(1)}px`;
-      el.style.top = `${clampedY.toFixed(1)}px`;
-      el.style.width = `${clampedW.toFixed(1)}px`;
-      el.style.height = `${clampedH.toFixed(1)}px`;
+      const clampedW = Math.round(Math.max(190, Math.min(W - 40, rect.w)));
+      const clampedH = Math.round(Math.max(165, Math.min(H - 110, rect.h)));
+      const clampedX = Math.round(Math.max(8, Math.min(W - clampedW - 8, rect.x)));
+      const clampedY = Math.round(Math.max(8, Math.min(H - clampedH - 8, rect.y)));
+      const key = `d|${clampedX}|${clampedY}|${clampedW}|${clampedH}|${visible ? 1 : 0}`;
+      if (lastNaviStyleKeyRef.current === key) return;
+      lastNaviStyleKeyRef.current = key;
+
+      el.dataset.mode = 'dash';
+      el.style.left = `${clampedX}px`;
+      el.style.top = `${clampedY}px`;
+      el.style.width = `${clampedW}px`;
+      el.style.height = `${clampedH}px`;
       el.style.transform = 'none';
       el.style.opacity = visible ? '1' : '0';
       el.style.pointerEvents = visible ? '' : 'none';
@@ -182,16 +195,20 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const handleWheelAnchor = useCallback(
     (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
       const el = wheelClusterRef.current;
-      if (!el) return;
-      if (!a.cockpit) return;
+      if (!el || !a.cockpit) return;
       const host = el.parentElement;
       const W = host?.clientWidth ?? window.innerWidth;
       const H = host?.clientHeight ?? window.innerHeight;
-      const x = Math.max(170, Math.min(W - 170, a.x));
-      const y = Math.max(90, Math.min(H - 120, a.y - 8));
-      el.style.left = `${x.toFixed(1)}px`;
-      el.style.top = `${y.toFixed(1)}px`;
-      el.style.transform = `translate(-50%, -100%) scale(${a.scale.toFixed(3)})`;
+      const x = Math.round(Math.max(170, Math.min(W - 170, a.x)));
+      const y = Math.round(Math.max(90, Math.min(H - 120, a.y - 8)));
+      const s = a.scale.toFixed(2);
+      const key = `${x}|${y}|${s}|${a.visible ? 1 : 0}`;
+      if (lastWheelStyleKeyRef.current === key) return;
+      lastWheelStyleKeyRef.current = key;
+
+      el.style.left = `${x}px`;
+      el.style.top = `${y}px`;
+      el.style.transform = `translate(-50%, -100%) scale(${s})`;
       el.style.opacity = a.visible ? '1' : '0';
       el.style.pointerEvents = a.visible ? '' : 'none';
     },
@@ -288,6 +305,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     }
   });
   const changeMirrorScale = useCallback((delta: number) => {
+    lastMirrorRectsRef.current.ts = 0;
     setMirrorScale((prev) => {
       const next = Math.round(Math.max(MIRROR_SCALE_MIN, Math.min(MIRROR_SCALE_MAX, prev + delta)) * 10) / 10;
       try {
@@ -299,14 +317,19 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     });
   }, []);
 
-  const getMirrorRects = useCallback(
-    () => ({
+  const getMirrorRects = useCallback(() => {
+    const now = performance.now();
+    if (now - lastMirrorRectsRef.current.ts < 250) {
+      return lastMirrorRectsRef.current.rects;
+    }
+    const rects = {
       left: leftMirrorRef.current?.getBoundingClientRect() ?? null,
       center: centerMirrorRef.current?.getBoundingClientRect() ?? null,
       right: rightMirrorRef.current?.getBoundingClientRect() ?? null,
-    }),
-    [],
-  );
+    };
+    lastMirrorRectsRef.current = { ts: now, rects };
+    return rects;
+  }, []);
 
   useEffect(() => {
     const host = hostRef.current;
