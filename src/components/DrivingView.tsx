@@ -119,11 +119,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         const h = Math.round(Math.max(260, Math.min(340, H * 0.44)));
         return { x: Math.round(W * 0.21), y: Math.round(H - 102 - h), w, h };
       }
-      // Large landscape panel filling the dashboard space left of the steering wheel
-      const w = Math.round(Math.max(280, Math.min(370, W * 0.275)));
-      const h = Math.round(Math.max(196, Math.min(238, H * 0.31)));
-      const x = Math.round(Math.max(20, W * 0.37 - w));
-      const y = Math.round(H - 96 - h);
+      // Large landscape car navi positioned at bottom-left above switches, matching reference screenshot
+      const w = Math.round(Math.max(290, Math.min(440, W * 0.275)));
+      const h = Math.round(Math.max(198, Math.min(285, H * 0.275)));
+      const x = Math.round(Math.max(16, W * 0.022));
+      const y = Math.round(Math.max(24, H - Math.round(Math.max(108, H * 0.138)) - h));
       return { x, y, w, h };
     },
     [],
@@ -274,7 +274,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const [coachMsg, setCoachMsg] = useState<CoachMessage | null>(null);
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
   const [voiceOn, setVoiceOn] = useState(config.voiceCoachEnabled);
-  const [naviMode, setNaviMode] = useState<NaviDisplayMode>(config.naviDisplayMode ?? 'smartphone');
+  const [naviMode, setNaviMode] = useState<NaviDisplayMode>(config.naviDisplayMode ?? 'carnavi');
   const [naviOrientation, setNaviOrientation] = useState<'landscape' | 'portrait'>('landscape');
   const [naviHeadingUp, setNaviHeadingUp] = useState<boolean>(config.naviHeadingUp ?? true);
   const [naviVoiceOn, setNaviVoiceOn] = useState<boolean>(config.naviVoiceEnabled ?? true);
@@ -364,63 +364,62 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       <div ref={hostRef} className="sim-canvas-host" />
 
       {/* Live Rear-View Mirror Frames (transparent interior lets GPU mirror blit show cleanly).
-          In the cockpit view the side mirrors are shown on the physical 3D door mirrors instead. */}
-      {hud?.viewMode !== 'chase' && (
-        <div className="mirrors-strip">
-          {hud?.viewMode === 'cockpit' ? (
-            <div className="mirror-placeholder" />
-          ) : (
-            <div
-              ref={leftMirrorRef}
-              className="mirror-frame side-mirror"
-              style={{ background: 'transparent' }}
-            >
-              <span className="mirror-label">左サイドミラー（巻き込み確認）</span>
-            </div>
-          )}
+          In the cockpit view the side mirrors are shown on the physical 3D door mirrors instead;
+          hood & chase (俯瞰) views display all 3 mirrors along the top edge. */}
+      <div className="mirrors-strip">
+        {hud?.viewMode === 'cockpit' ? (
+          <div className="mirror-placeholder" />
+        ) : (
           <div
-            ref={centerMirrorRef}
-            className="mirror-frame center-mirror"
+            ref={leftMirrorRef}
+            className="mirror-frame side-mirror"
             style={{ background: 'transparent' }}
           >
-            <span className="mirror-label">ルームミラー</span>
+            <span className="mirror-label">左サイドミラー（巻き込み確認）</span>
           </div>
-          {hud?.viewMode === 'cockpit' ? (
-            <div className="mirror-placeholder" />
-          ) : (
-            <div
-              ref={rightMirrorRef}
-              className="mirror-frame side-mirror"
-              style={{ background: 'transparent', justifySelf: 'end' }}
-            >
-              <span className="mirror-label">右サイドミラー（路駐回避確認）</span>
-            </div>
-          )}
-          <div className="mirror-size-controls" aria-label="ミラーサイズ">
-            <button
-              id="mirror-size-up-btn"
-              type="button"
-              className="mirror-size-btn"
-              onClick={() => changeMirrorScale(0.2)}
-              disabled={mirrorScale >= MIRROR_SCALE_MAX}
-              title="ミラー映像を拡大"
-            >
-              ＋
-            </button>
-            <span className="mirror-size-value">{Math.round(mirrorScale * 100)}%</span>
-            <button
-              id="mirror-size-down-btn"
-              type="button"
-              className="mirror-size-btn"
-              onClick={() => changeMirrorScale(-0.2)}
-              disabled={mirrorScale <= MIRROR_SCALE_MIN}
-              title="ミラー映像を縮小"
-            >
-              －
-            </button>
-          </div>
+        )}
+        <div
+          ref={centerMirrorRef}
+          className="mirror-frame center-mirror"
+          style={{ background: 'transparent' }}
+        >
+          <span className="mirror-label">ルームミラー</span>
         </div>
-      )}
+        {hud?.viewMode === 'cockpit' ? (
+          <div className="mirror-placeholder" />
+        ) : (
+          <div
+            ref={rightMirrorRef}
+            className="mirror-frame side-mirror"
+            style={{ background: 'transparent', justifySelf: 'end' }}
+          >
+            <span className="mirror-label">右サイドミラー（路駐回避確認）</span>
+          </div>
+        )}
+        <div className="mirror-size-controls" aria-label="ミラーサイズ">
+          <button
+            id="mirror-size-up-btn"
+            type="button"
+            className="mirror-size-btn"
+            onClick={() => changeMirrorScale(0.2)}
+            disabled={mirrorScale >= MIRROR_SCALE_MAX}
+            title="ミラー映像を拡大"
+          >
+            ＋
+          </button>
+          <span className="mirror-size-value">{Math.round(mirrorScale * 100)}%</span>
+          <button
+            id="mirror-size-down-btn"
+            type="button"
+            className="mirror-size-btn"
+            onClick={() => changeMirrorScale(-0.2)}
+            disabled={mirrorScale <= MIRROR_SCALE_MIN}
+            title="ミラー映像を縮小"
+          >
+            －
+          </button>
+        </div>
+      </div>
 
       {/* Cockpit viewpoint controls: zoom (Shift+"-" / Shift+"+") & left door mirror glance (M) */}
       {hud?.viewMode === 'cockpit' && (

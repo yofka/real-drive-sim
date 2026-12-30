@@ -764,7 +764,7 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
                 <button
                   key={m}
                   type="button"
-                  className={`choice-card ${(config.naviDisplayMode ?? 'smartphone') === m ? 'selected' : ''}`}
+                  className={`choice-card ${(config.naviDisplayMode ?? 'carnavi') === m ? 'selected' : ''}`}
                   onClick={() => onChangeConfig({ ...config, naviDisplayMode: m })}
                 >
                   <span className="choice-title">{title}</span>
@@ -798,7 +798,7 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
                   ...config,
                   coachingMode: 'exam',
                   voiceCoachEnabled: false,
-                  naviDisplayMode: 'smartphone',
+                  naviDisplayMode: 'carnavi',
                   naviVoiceEnabled: true,
                   naviHeadingUp: true,
                 })

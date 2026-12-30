@@ -429,15 +429,11 @@ export class SimEngine {
     }
 
     const mirrorRects = this.callbacks.getMirrorRects();
-    if (this.viewMode !== 'chase') {
-      this.cockpit.updateMirrorTextures(this.renderer, this.scene, mirrorRects, this.viewMode);
-    }
+    this.cockpit.updateMirrorTextures(this.renderer, this.scene, mirrorRects, this.viewMode);
     this.renderer.setRenderTarget(null);
     this.renderer.clear();
     this.renderer.render(this.scene, this.camera);
-    if (this.viewMode !== 'chase') {
-      this.cockpit.blitMirrorSlots(this.renderer, mirrorRects);
-    }
+    this.cockpit.blitMirrorSlots(this.renderer, mirrorRects);
 
     // Emit HUD state at ~15Hz for smooth React UI without overhead
     this.hudEmitAccum += dt;

@@ -209,11 +209,11 @@ export class InputManager {
       else if (code === 'KeyE' || code === 'Period') this.onAction('rightBlinker');
       else if (code === 'KeyO') this.onAction('cancelBlinker');
       else if (code === 'KeyH') this.onAction('hazard');
-      // Direct AT gears (1:P, 2:R, 3:N, 4:D) + G cycle
-      else if (code === 'Digit1') this.onAction('shiftP');
-      else if (code === 'Digit2') this.onAction('shiftR');
-      else if (code === 'Digit3') this.onAction('shiftN');
-      else if (code === 'Digit4') this.onAction('shiftD');
+      // Direct AT gears (1:P, 2:R, 3:N, 4:D) + G cycle (numpad also supported)
+      else if (code === 'Digit1' || code === 'Numpad1') this.onAction('shiftP');
+      else if (code === 'Digit2' || code === 'Numpad2') this.onAction('shiftR');
+      else if (code === 'Digit3' || code === 'Numpad3') this.onAction('shiftN');
+      else if (code === 'Digit4' || code === 'Numpad4') this.onAction('shiftD');
       else if (code === 'KeyG') this.onAction('shiftToggle');
       // Center trackpad steering instantly
       else if (code === 'KeyX') {

@@ -31,7 +31,7 @@ export const App: React.FC = () => {
       requirePreDriveRoutine: true,
       voiceCoachEnabled: true,
       voiceRate: 1.05,
-      naviDisplayMode: 'smartphone',
+      naviDisplayMode: 'carnavi',
       naviVoiceEnabled: true,
       naviHeadingUp: true,
       autoCameraLookOnSteer: false,

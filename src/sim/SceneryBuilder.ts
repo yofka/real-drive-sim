@@ -198,40 +198,106 @@ export class SceneryBuilder {
     }
     if (!Number.isFinite(minY)) minY = 0;
 
-    // 1. Wide sloped 3D hillside terrain ribbon flanking the road (follows exact elevation!)
-    const n = active.length;
-    const halfSpan = 135;
-    const pos = new Float32Array(n * 2 * 3);
-    const norm = new Float32Array(n * 2 * 3);
-    const idxArr: number[] = [];
-    for (let i = 0; i < n; i++) {
+    // 1. Smooth single-valued heightfield terrain mesh (NEVER folds or slices across roads on curves/hills!)
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const s of active) {
+      if (s.x < minX) minX = s.x;
+      if (s.x > maxX) maxX = s.x;
+      if (s.z < minZ) minZ = s.z;
+      if (s.z > maxZ) maxZ = s.z;
+    }
+    const pad = 135;
+    minX -= pad;
+    maxX += pad;
+    minZ -= pad;
+    maxZ += pad;
+
+    const spanX = Math.max(10, maxX - minX);
+    const spanZ = Math.max(10, maxZ - minZ);
+    const cols = 72;
+    const rows = 72;
+    // Subsample route for fast IDW elevation lookup (every ~8m is plenty for smooth hills)
+    const refPts: Array<{ x: number; z: number; y: number }> = [];
+    for (let i = 0; i < active.length; i += 2) {
       const s = active[i];
-      const rx = Math.cos(s.heading);
-      const rz = Math.sin(s.heading);
-      const ty = (s.y ?? 0) - 0.16;
-      const v = i * 2;
-      pos[v * 3] = s.x - rx * halfSpan;
-      pos[v * 3 + 1] = ty;
-      pos[v * 3 + 2] = s.z - rz * halfSpan;
-      pos[(v + 1) * 3] = s.x + rx * halfSpan;
-      pos[(v + 1) * 3 + 1] = ty;
-      pos[(v + 1) * 3 + 2] = s.z + rz * halfSpan;
-      norm[v * 3 + 1] = 1;
-      norm[(v + 1) * 3 + 1] = 1;
-      if (i < n - 1) {
-        idxArr.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
+      refPts.push({ x: s.x, z: s.z, y: s.y ?? 0 });
+    }
+    if (active.length > 0) {
+      const last = active[active.length - 1];
+      refPts.push({ x: last.x, z: last.z, y: last.y ?? 0 });
+    }
+
+    const sampleTerrainY = (vx: number, vz: number): number => {
+      // Blend the closest 4 route stations by inverse-distance-squared so curves & valleys stay smooth
+      let d0 = Infinity, d1 = Infinity, d2 = Infinity, d3 = Infinity;
+      let y0 = 0, y1 = 0, y2 = 0, y3 = 0;
+      for (let k = 0; k < refPts.length; k++) {
+        const p = refPts[k];
+        const dx = vx - p.x;
+        const dz = vz - p.z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < d0) {
+          d3 = d2; y3 = y2;
+          d2 = d1; y2 = y1;
+          d1 = d0; y1 = y0;
+          d0 = dSq; y0 = p.y;
+        } else if (dSq < d1) {
+          d3 = d2; y3 = y2;
+          d2 = d1; y2 = y1;
+          d1 = dSq; y1 = p.y;
+        } else if (dSq < d2) {
+          d3 = d2; y3 = y2;
+          d2 = dSq; y2 = p.y;
+        } else if (dSq < d3) {
+          d3 = dSq; y3 = p.y;
+        }
+      }
+      // If very close to the road, lock tightly underneath the asphalt so roads never clip or float
+      if (d0 < 36) return y0 - 0.18;
+      const w0 = 1 / (d0 + 25);
+      const w1 = d1 < Infinity ? 1 / (d1 + 25) : 0;
+      const w2 = d2 < Infinity ? 1 / (d2 + 25) : 0;
+      const w3 = d3 < Infinity ? 1 / (d3 + 25) : 0;
+      const wSum = w0 + w1 + w2 + w3;
+      return (y0 * w0 + y1 * w1 + y2 * w2 + y3 * w3) / wSum - 0.22;
+    };
+
+    const pos = new Float32Array((cols + 1) * (rows + 1) * 3);
+    const idxArr: number[] = [];
+    for (let rz = 0; rz <= rows; rz++) {
+      const vz = minZ + (rz / rows) * spanZ;
+      for (let cx = 0; cx <= cols; cx++) {
+        const vx = minX + (cx / cols) * spanX;
+        const v = rz * (cols + 1) + cx;
+        pos[v * 3] = vx;
+        pos[v * 3 + 1] = sampleTerrainY(vx, vz);
+        pos[v * 3 + 2] = vz;
+      }
+    }
+    for (let rz = 0; rz < rows; rz++) {
+      for (let cx = 0; cx < cols; cx++) {
+        const a = rz * (cols + 1) + cx;
+        const b = a + 1;
+        const c = a + (cols + 1);
+        const d = c + 1;
+        // Counter-clockwise upward-facing triangles (+Y normal)
+        idxArr.push(a, c, b, b, c, d);
       }
     }
     const terrainGeo = new THREE.BufferGeometry();
     terrainGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    terrainGeo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
     terrainGeo.setIndex(idxArr);
     terrainGeo.computeVertexNormals();
 
     const terrainMat = new THREE.MeshStandardMaterial({
       color: 0x62735c,
       roughness: 0.96,
-      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2,
     });
     this.group.add(new THREE.Mesh(terrainGeo, terrainMat));
 

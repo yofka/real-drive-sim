@@ -71,12 +71,17 @@ export class VehiclePhysics {
   }
 
   public isPreDriveReady(): boolean {
-    return this.state.seatbeltOn && this.state.engineOn && !this.state.parkingBrakeOn && this.state.gear === 'D';
+    return (
+      this.state.seatbeltOn &&
+      this.state.engineOn &&
+      !this.state.parkingBrakeOn &&
+      (this.state.gear === 'D' || this.state.gear === 'R')
+    );
   }
 
   public setGear(next: GearPosition, brakeInput: number): boolean {
-    // Realistic AT interlock: must be nearly stopped (and preferably braking) to shift P/R/D
-    if (Math.abs(this.state.speed) > 1.2) return false;
+    // Realistic AT interlock: must be nearly stopped to shift P/R/D
+    if (Math.abs(this.state.speed) > 1.8) return false;
     if (this.state.gear === 'P' && next !== 'P' && brakeInput < 0.05 && this.state.engineOn) {
       // Allow UI button click shifting if stationary, still gentle
     }
@@ -157,9 +162,9 @@ export class VehiclePhysics {
         }
       } else if (this.state.gear === 'R') {
         if (throttleCurve > 0.01) {
-          accel -= throttleCurve * this.spec.maxAccel * 0.65;
+          accel -= throttleCurve * this.spec.maxAccel * 0.95;
         } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed > CREEP_SPEED_R_MS) {
-          accel -= 0.24 + 1.3 * (1 - Math.max(0, -this.state.speed) / Math.abs(CREEP_SPEED_R_MS));
+          accel -= 0.45 + 1.4 * (1 - Math.max(0, -this.state.speed) / Math.abs(CREEP_SPEED_R_MS));
         }
       }
 
