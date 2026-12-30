@@ -24,12 +24,17 @@ interface CarNaviWidgetProps {
   vehicle: VehicleState;
   guidance: CarNavGuidance;
   mode: NaviDisplayMode;
+  orientation?: 'landscape' | 'portrait';
   headingUp: boolean;
   voiceEnabled: boolean;
   onChangeMode: (mode: NaviDisplayMode) => void;
+  onToggleOrientation?: () => void;
   onToggleHeadingUp: () => void;
   onToggleVoice: () => void;
   onRepeatVoice: () => void;
+  onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
+  onResizeStart?: (e: React.PointerEvent<HTMLElement>) => void;
+  onResetLayout?: () => void;
 }
 
 const tileCache = new Map<string, HTMLImageElement | 'error'>();
@@ -82,19 +87,33 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
   vehicle,
   guidance,
   mode,
+  orientation = 'landscape',
   headingUp,
   voiceEnabled,
   onChangeMode,
+  onToggleOrientation,
   onToggleHeadingUp,
   onToggleVoice,
   onRepeatVoice,
+  onDragStart,
+  onResizeStart,
+  onResetLayout,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [baseZoom, setBaseZoom] = useState<number>(16);
   const [mapProvider, setMapProvider] = useState<'gsi' | 'osm'>('gsi');
+  const [resizeTick, setResizeTick] = useState(0);
 
   // Auto-zoom in by +1 when approaching a turn (just like real Japanese car navs!)
   const effectiveZoom = Math.min(18, guidance.approachingTurn ? baseZoom + 1 : baseZoom);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setResizeTick((t) => t + 1));
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, [mode, orientation]);
 
   useEffect(() => {
     if (mode === 'off') return;
@@ -290,7 +309,7 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
     ctx.restore();
 
     ctx.restore();
-  }, [route, vehicle, effectiveZoom, headingUp, mode, mapProvider]);
+  }, [route, vehicle, effectiveZoom, headingUp, mode, orientation, mapProvider, resizeTick]);
 
   if (mode === 'off') {
     return (
@@ -299,7 +318,7 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
           id="open-carnavi-btn"
           type="button"
           className="btn btn-dark btn-sm"
-          onClick={() => onChangeMode('smartphone')}
+          onClick={() => onChangeMode('carnavi')}
         >
           <Smartphone size={15} /> カーナビを表示
         </button>
@@ -318,15 +337,28 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
       ? `${(guidance.nextDistanceMeters / 1000).toFixed(1)} km`
       : `${Math.max(10, Math.round(guidance.nextDistanceMeters / 10) * 10)} m`;
 
+  const modeClass =
+    mode === 'smartphone'
+      ? orientation === 'portrait'
+        ? 'mode-smartphone mode-portrait'
+        : 'mode-smartphone mode-landscape'
+      : 'mode-carnavi';
+
   return (
     <aside
-      className={`carnavi-unit ${mode === 'smartphone' ? 'mode-smartphone' : 'mode-carnavi'}`}
+      className={`carnavi-unit ${modeClass}`}
       aria-label="車載カーナビ・スマホナビ"
     >
-      {/* Top Turn-by-Turn Green/Blue Guidance Banner */}
-      <div className={`carnavi-banner ${guidance.approachingTurn ? 'imminent' : ''}`}>
+      {/* Top Turn-by-Turn Green/Blue Guidance Banner (drag to reposition) */}
+      <div
+        className={`carnavi-banner ${guidance.approachingTurn ? 'imminent' : ''}`}
+        onPointerDown={onDragStart}
+        onDoubleClick={onResetLayout}
+        style={onDragStart ? { cursor: 'grab', touchAction: 'none' } : undefined}
+        title={onDragStart ? 'ドラッグで位置を移動 / ダブルクリックで初期位置に戻す' : undefined}
+      >
         <div className="carnavi-turn-arrow">
-          <DirectionIcon dir={guidance.nextDirection} size={24} />
+          <DirectionIcon dir={guidance.nextDirection} size={22} />
         </div>
         <div className="carnavi-turn-meta">
           <div className="carnavi-turn-dist-row">
@@ -346,6 +378,7 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
         <button
           type="button"
           className="carnavi-icon-btn"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={() => onChangeMode('off')}
           title="ナビを折りたたむ"
           aria-label="ナビを折りたたむ"
@@ -444,17 +477,39 @@ export const CarNaviWidget: React.FC<CarNaviWidgetProps> = ({
             {voiceEnabled ? <Volume2 size={12} /> : <VolumeX size={12} />}
             ナビ声
           </button>
+          {mode === 'smartphone' && onToggleOrientation && (
+            <button
+              type="button"
+              className="carnavi-mini-btn"
+              onClick={onToggleOrientation}
+              title="スマホの縦置き / 横置きを切替"
+            >
+              <Smartphone size={12} />
+              {orientation === 'portrait' ? '横置き' : '縦置き'}
+            </button>
+          )}
           <button
             type="button"
             className="carnavi-mini-btn"
             onClick={() => onChangeMode(mode === 'smartphone' ? 'carnavi' : 'smartphone')}
-            title="スマホ縦置き / 車載横画面を切替"
+            title="スマホ / 車載ナビを切替"
           >
             {mode === 'smartphone' ? <Monitor size={12} /> : <Smartphone size={12} />}
-            {mode === 'smartphone' ? '車載横' : 'スマホ縦'}
+            {mode === 'smartphone' ? '車載ナビ' : 'スマホ'}
           </button>
         </div>
       </div>
+
+      {/* Bottom-right resize grip */}
+      {onResizeStart && (
+        <div
+          className="carnavi-resize-handle"
+          onPointerDown={onResizeStart}
+          onDoubleClick={onResetLayout}
+          title="ドラッグでサイズ変更 / ダブルクリックで初期サイズに戻す"
+          aria-label="ナビサイズ変更ハンドル"
+        />
+      )}
     </aside>
   );
 };

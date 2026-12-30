@@ -69,6 +69,10 @@ export interface SimCallbacks {
   getMirrorRects: () => MirrorSlotRects;
   /** Called every frame with the dashboard navi mount position (CSS px) for docking the navi screen */
   onNaviDock?: (anchor: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => void;
+  /** Called every frame with steering wheel center position (CSS px) in cockpit view */
+  onWheelAnchor?: (anchor: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => void;
+  /** Called when the user presses ? to toggle the shortcut list overlay */
+  onToggleHelp?: () => void;
 }
 
 export class SimEngine {
@@ -310,6 +314,8 @@ export class SimEngine {
       this.physics.state.seatbeltOn = !this.physics.state.seatbeltOn;
     } else if (action === 'engine') {
       this.physics.state.engineOn = !this.physics.state.engineOn;
+    } else if (action === 'toggleHelp') {
+      this.callbacks.onToggleHelp?.();
     }
   }
 
@@ -395,10 +401,17 @@ export class SimEngine {
     );
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
-    if (this.callbacks.onNaviDock) {
+    if (this.callbacks.onNaviDock || this.callbacks.onWheelAnchor) {
       const el = this.renderer.domElement;
-      const a = this.cockpit.getNaviDockAnchor(this.camera, this.viewMode, el.clientWidth, el.clientHeight);
-      this.callbacks.onNaviDock({ ...a, cockpit: this.viewMode === 'cockpit' });
+      const isCockpit = this.viewMode === 'cockpit';
+      if (this.callbacks.onNaviDock) {
+        const a = this.cockpit.getNaviDockAnchor(this.camera, this.viewMode, el.clientWidth, el.clientHeight);
+        this.callbacks.onNaviDock({ ...a, cockpit: isCockpit });
+      }
+      if (this.callbacks.onWheelAnchor) {
+        const w = this.cockpit.getSteeringWheelAnchor(this.camera, this.viewMode, el.clientWidth, el.clientHeight);
+        this.callbacks.onWheelAnchor({ ...w, cockpit: isCockpit });
+      }
     }
 
     const mirrorRects = this.callbacks.getMirrorRects();

@@ -122,7 +122,8 @@ export type InputAction =
   | 'engine'
   | 'zoomIn'
   | 'zoomOut'
-  | 'mirrorGlanceLeft';
+  | 'mirrorGlanceLeft'
+  | 'toggleHelp';
 
 export function normalizePedalAxis(raw: number, rest: number, full: number): number {
   const span = full - rest;
@@ -134,6 +135,11 @@ export function normalizePedalAxis(raw: number, rest: number, full: number): num
 export class InputManager {
   private calibration: WheelCalibration;
   private keys = new Set<string>();
+  // Physical key codes currently producing the "strong accel" (\\) and "full throttle" (]) pedals.
+  // Detected by the produced character so both JIS (\\ = IntlRo next to the up arrow, ] = Backslash code)
+  // and US layouts (\\ = Backslash, ] = BracketRight) work.
+  private strongAccelCodes = new Set<string>();
+  private fullAccelCodes = new Set<string>();
   private prevWheelButtons = new Map<number, boolean>();
   private smoothKbSteer = 0;
   private kbSteerHoldSec = 0;
@@ -158,7 +164,24 @@ export class InputManager {
       const wasDown = this.keys.has(code);
       this.keys.add(code);
 
+      // Pedal keys: "\\" = deep accelerator (hill climbing), "]" = flat-out (べた踏み)
+      if (e.key === ']') {
+        this.fullAccelCodes.add(code);
+        e.preventDefault();
+        return;
+      }
+      if (e.key === '\\' || e.key === '¥' || code === 'IntlRo' || code === 'IntlYen') {
+        this.strongAccelCodes.add(code);
+        e.preventDefault();
+        return;
+      }
+
       if (wasDown) return;
+      if (e.key === '?') {
+        e.preventDefault();
+        this.onAction('toggleHelp');
+        return;
+      }
       // Cockpit viewpoint zoom: Shift+"-" = zoom in (closer), Shift+"+" = zoom out (pull back)
       // JIS: "+" is Shift+";" (Semicolon) / US: "+" is Shift+"=" (Equal); numpad +/- also work
       if (code === 'NumpadAdd' || e.key === '+' || (e.shiftKey && (code === 'Semicolon' || code === 'Equal'))) {
@@ -180,13 +203,11 @@ export class InputManager {
       else if (code === 'KeyE' || code === 'Period') this.onAction('rightBlinker');
       else if (code === 'KeyO') this.onAction('cancelBlinker');
       else if (code === 'KeyH') this.onAction('hazard');
-      // Direct AT gears (1:P, 2:R, 3:N, 4:D) + [/] step + G cycle
+      // Direct AT gears (1:P, 2:R, 3:N, 4:D) + G cycle
       else if (code === 'Digit1') this.onAction('shiftP');
       else if (code === 'Digit2') this.onAction('shiftR');
       else if (code === 'Digit3') this.onAction('shiftN');
       else if (code === 'Digit4') this.onAction('shiftD');
-      else if (code === 'BracketLeft') this.onAction('shiftDown');
-      else if (code === 'BracketRight') this.onAction('shiftUp');
       else if (code === 'KeyG') this.onAction('shiftToggle');
       // Center trackpad steering instantly
       else if (code === 'KeyX') {
@@ -206,6 +227,8 @@ export class InputManager {
 
     this.keyUpHandler = (e: KeyboardEvent) => {
       this.keys.delete(e.code);
+      this.strongAccelCodes.delete(e.code);
+      this.fullAccelCodes.delete(e.code);
     };
 
     // Two-finger horizontal trackpad swipe for smooth fine steering
@@ -214,7 +237,8 @@ export class InputManager {
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 0.4 && Math.abs(e.deltaX) > 0.5) {
         e.preventDefault();
         const fineScale = e.shiftKey ? 0.0009 : 0.0022;
-        this.nudgeTrackpadSteer(e.deltaX * fineScale);
+        // Swipe right -> steer right (two-finger swipes report deltaX < 0 when fingers move right)
+        this.nudgeTrackpadSteer(-e.deltaX * fineScale);
       }
     };
   }
@@ -236,6 +260,8 @@ export class InputManager {
       this.wheelTarget = null;
     }
     this.keys.clear();
+    this.strongAccelCodes.clear();
+    this.fullAccelCodes.clear();
   }
 
   setCalibration(calibration: WheelCalibration): void {
@@ -278,7 +304,9 @@ export class InputManager {
     // Keyboard steering / pedals
     const kbLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
     const kbRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
-    const kbAccel = this.keys.has('KeyW') || this.keys.has('ArrowUp');
+    const kbFull = this.fullAccelCodes.size > 0;
+    const kbStrong = this.strongAccelCodes.size > 0;
+    const kbAccel = this.keys.has('KeyW') || this.keys.has('ArrowUp') || kbStrong || kbFull;
     const kbBrake = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.keys.has('Space');
     const kbFine = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     const kbLookLeft = this.keys.has('KeyZ');
@@ -316,7 +344,7 @@ export class InputManager {
     }
 
     // Progressive gentle throttle/brake (Shift+W = slow crawl for narrow streets & parking)
-    const targetKbThrottle = kbAccel ? (kbFine ? 0.28 : 0.65) : 0;
+    const targetKbThrottle = kbFull ? 1.0 : kbStrong ? 0.88 : kbAccel ? (kbFine ? 0.28 : 0.65) : 0;
     this.smoothKbThrottle += (targetKbThrottle - this.smoothKbThrottle) * Math.min(1, dt * 5.2);
     const targetKbBrake = kbBrake ? (kbFine ? 0.42 : 0.85) : 0;
     this.smoothKbBrake += (targetKbBrake - this.smoothKbBrake) * Math.min(1, dt * 8.5);

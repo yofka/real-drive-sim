@@ -1681,12 +1681,11 @@ input[type='range'] {
 
 
 
-/* Navi / smartphone docked on the dashboard center-console mount (cockpit view) */
+/* Navi / smartphone docked on the dashboard left of steering wheel (cockpit view) */
 .navi-dock {
   position: absolute;
   z-index: 20;
-  transform-origin: 50% 100%;
-  transition: opacity 0.18s ease, scale 0.15s ease;
+  transition: opacity 0.18s ease;
 }
 
 .navi-dock[data-mode='fallback'] {
@@ -1702,6 +1701,147 @@ input[type='range'] {
 }
 
 .navi-dock[data-mode='dash'] .carnavi-unit {
-  border-radius: 14px 14px 8px 8px;
-  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+  width: 100%;
+  height: 100%;
+  border-radius: 16px;
+  border-width: 3px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.navi-dock[data-mode='dash'] .carnavi-map-wrap {
+  flex: 1;
+  min-height: 70px;
+  height: auto !important;
+}
+
+/* Smartphone landscape (default) vs portrait */
+.carnavi-unit.mode-smartphone.mode-landscape {
+  width: 340px;
+  border-radius: 16px;
+}
+
+.carnavi-unit.mode-smartphone.mode-landscape .carnavi-map-wrap {
+  height: 168px;
+}
+
+.carnavi-unit.mode-smartphone.mode-portrait {
+  width: 248px;
+}
+
+.carnavi-unit.mode-smartphone.mode-portrait .carnavi-map-wrap {
+  height: 224px;
+}
+
+/* Bottom-right corner resize handle */
+.carnavi-resize-handle {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  z-index: 5;
+  touch-action: none;
+  background:
+    linear-gradient(135deg, transparent 48%, rgba(148, 163, 184, 0.7) 48%, rgba(148, 163, 184, 0.7) 58%, transparent 58%),
+    linear-gradient(135deg, transparent 68%, rgba(148, 163, 184, 0.85) 68%, rgba(148, 163, 184, 0.85) 78%, transparent 78%);
+  border-bottom-right-radius: 12px;
+}
+
+/* Pre-drive checklist centered below AI instructor banner in cockpit view */
+.predrive-card.centered {
+  top: calc(174px + (var(--mirror-scale, 1) - 1) * 112px);
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Speedometer & AT shift cluster mounted inside the 3D steering wheel in cockpit view */
+.instrument-cluster.wheel-cluster {
+  position: absolute;
+  z-index: 16;
+  padding: 6px 10px;
+  gap: 8px;
+  background: rgba(11, 17, 26, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(6px);
+  transition: opacity 0.15s ease;
+}
+
+.wheel-cluster .speed-sign-badge {
+  width: 30px;
+  height: 30px;
+  font-size: 0.78rem;
+  border-width: 3px;
+}
+
+.wheel-cluster .speed-val {
+  font-size: 1.45rem;
+}
+
+.wheel-gear-rack {
+  gap: 2px;
+  padding: 2px;
+}
+
+.wheel-gear-rack .gear-btn {
+  padding: 3px 6px;
+  font-size: 0.72rem;
+}
+
+/* Key hints panel between steering wheel & right side mirror */
+.cockpit-key-hints {
+  position: absolute;
+  right: 16px;
+  bottom: 164px;
+  z-index: 15;
+  background: rgba(12, 18, 28, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  padding: 6px 9px;
+  color: #e2e8f0;
+  font-size: 0.68rem;
+  line-height: 1.55;
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(4px);
+}
+
+.cockpit-key-hints kbd,
+.shortcut-list kbd {
+  display: inline-block;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 700;
+  color: #f8fafc;
+  background: #1e293b;
+  border: 1px solid #475569;
+  border-radius: 4px;
+  line-height: 1.35;
+}
+
+.key-help-trigger {
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.key-help-trigger:hover {
+  background: rgba(56, 189, 248, 0.28);
+}
+
+.shortcut-list {
+  margin: 6px 0 0;
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }

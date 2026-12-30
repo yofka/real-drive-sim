@@ -44,6 +44,34 @@ const MIRROR_SCALE_KEY = 'real_drive_sim_mirror_scale';
 const MIRROR_SCALE_MIN = 0.8;
 const MIRROR_SCALE_MAX = 2.0;
 
+const NAVI_LAYOUT_KEY = 'real_drive_sim_navi_layout_v1';
+interface NaviLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function loadNaviLayout(): NaviLayout | null {
+  try {
+    const raw = localStorage.getItem(NAVI_LAYOUT_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<NaviLayout>;
+    if (
+      typeof p.x === 'number' &&
+      typeof p.y === 'number' &&
+      typeof p.w === 'number' &&
+      typeof p.h === 'number' &&
+      Number.isFinite(p.x + p.y + p.w + p.h)
+    ) {
+      return { x: p.x, y: p.y, w: p.w, h: p.h };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export const DrivingView: React.FC<DrivingViewProps> = ({
   route,
   config,
@@ -58,18 +86,63 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const rightMirrorRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SimEngine | null>(null);
   const naviDockRef = useRef<HTMLDivElement | null>(null);
-  const naviHoverRef = useRef(false);
+  const wheelClusterRef = useRef<HTMLDivElement | null>(null);
+  const naviVisibleRef = useRef(true);
+  const naviModeCockpitRef = useRef(true);
 
-  // Dock the navi screen onto the dashboard center-console mount (updated every frame, no React re-render)
-  const handleNaviDock = useCallback(
-    (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
+  const [naviLayout, setNaviLayout] = useState<NaviLayout | null>(() => loadNaviLayout());
+  const naviLayoutRef = useRef<NaviLayout | null>(naviLayout);
+  naviLayoutRef.current = naviLayout;
+
+  const dragStateRef = useRef<
+    | { kind: 'move'; startX: number; startY: number; origX: number; origY: number; origW: number; origH: number }
+    | { kind: 'resize'; startX: number; startY: number; origX: number; origY: number; origW: number; origH: number }
+    | null
+  >(null);
+
+  const [showHelp, setShowHelp] = useState(false);
+
+  const saveNaviLayout = useCallback((layout: NaviLayout | null) => {
+    setNaviLayout(layout);
+    try {
+      if (layout) localStorage.setItem(NAVI_LAYOUT_KEY, JSON.stringify(layout));
+      else localStorage.removeItem(NAVI_LAYOUT_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Compute default cockpit navi rect matching the area left of the steering wheel,
+  // with only the top edge slightly overlapping the windshield.
+  const getDefaultCockpitNavi = useCallback(
+    (W: number, H: number, isPortrait: boolean): NaviLayout => {
+      if (isPortrait) {
+        const w = Math.round(Math.max(200, Math.min(250, W * 0.19)));
+        const h = Math.round(Math.max(260, Math.min(340, H * 0.44)));
+        return { x: Math.round(W * 0.21), y: Math.round(H - 102 - h), w, h };
+      }
+      // Large landscape panel filling the dashboard space left of the steering wheel
+      const w = Math.round(Math.max(280, Math.min(370, W * 0.275)));
+      const h = Math.round(Math.max(196, Math.min(238, H * 0.31)));
+      const x = Math.round(Math.max(20, W * 0.37 - w));
+      const y = Math.round(H - 96 - h);
+      return { x, y, w, h };
+    },
+    [],
+  );
+
+  // Position the dashboard navi (fixed readable size left of wheel in cockpit, top-left in hood/chase)
+  const applyNaviDockStyle = useCallback(
+    (isCockpit: boolean, visible: boolean) => {
       const el = naviDockRef.current;
       if (!el) return;
-      if (!a.cockpit) {
+      if (!isCockpit) {
         if (el.dataset.mode !== 'fallback') {
           el.dataset.mode = 'fallback';
           el.style.left = '';
           el.style.top = '';
+          el.style.width = '';
+          el.style.height = '';
           el.style.transform = '';
           el.style.opacity = '';
           el.style.pointerEvents = '';
@@ -78,20 +151,121 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       }
       el.dataset.mode = 'dash';
       const host = el.parentElement;
-      const H = host?.clientHeight ?? window.innerHeight;
       const W = host?.clientWidth ?? window.innerWidth;
-      // Hovering the dashboard screen enlarges it temporarily so its buttons are easy to operate
-      const scale = naviHoverRef.current && a.visible ? 1 : a.scale;
-      const boxW = el.offsetWidth * scale;
-      // Keep the screen above the bottom instrument bar and inside the viewport
-      const bottomLimit = H - 118;
-      const y = Math.min(a.y, bottomLimit);
-      const x = Math.max(boxW / 2 + 8, Math.min(W - boxW / 2 - 8, a.x));
+      const H = host?.clientHeight ?? window.innerHeight;
+      const saved = naviLayoutRef.current;
+      const isPortrait = el.dataset.portrait === '1';
+      const rect = saved ?? getDefaultCockpitNavi(W, H, isPortrait);
+      const clampedW = Math.max(190, Math.min(W - 40, rect.w));
+      const clampedH = Math.max(165, Math.min(H - 110, rect.h));
+      const clampedX = Math.max(8, Math.min(W - clampedW - 8, rect.x));
+      const clampedY = Math.max(8, Math.min(H - clampedH - 8, rect.y));
+      el.style.left = `${clampedX.toFixed(1)}px`;
+      el.style.top = `${clampedY.toFixed(1)}px`;
+      el.style.width = `${clampedW.toFixed(1)}px`;
+      el.style.height = `${clampedH.toFixed(1)}px`;
+      el.style.transform = 'none';
+      el.style.opacity = visible ? '1' : '0';
+      el.style.pointerEvents = visible ? '' : 'none';
+    },
+    [getDefaultCockpitNavi],
+  );
+
+  const handleNaviDock = useCallback(
+    (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
+      naviModeCockpitRef.current = a.cockpit;
+      naviVisibleRef.current = a.visible;
+      applyNaviDockStyle(a.cockpit, a.visible);
+    },
+    [applyNaviDockStyle],
+  );
+
+  // Position the speedometer & shift readout directly inside the 3D steering wheel in cockpit view
+  const handleWheelAnchor = useCallback(
+    (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
+      const el = wheelClusterRef.current;
+      if (!el) return;
+      if (!a.cockpit) return;
+      const host = el.parentElement;
+      const W = host?.clientWidth ?? window.innerWidth;
+      const H = host?.clientHeight ?? window.innerHeight;
+      const x = Math.max(160, Math.min(W - 160, a.x));
+      const y = Math.max(180, Math.min(H - 84, a.y + 52));
       el.style.left = `${x.toFixed(1)}px`;
       el.style.top = `${y.toFixed(1)}px`;
-      el.style.transform = `translate(-50%, -100%) scale(${scale.toFixed(3)})`;
+      el.style.transform = `translate(-50%, -50%) scale(${a.scale.toFixed(3)})`;
       el.style.opacity = a.visible ? '1' : '0';
       el.style.pointerEvents = a.visible ? '' : 'none';
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const d = dragStateRef.current;
+      if (!d) return;
+      const host = naviDockRef.current?.parentElement;
+      const W = host?.clientWidth ?? window.innerWidth;
+      const H = host?.clientHeight ?? window.innerHeight;
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      if (d.kind === 'move') {
+        const next: NaviLayout = {
+          x: Math.max(8, Math.min(W - d.origW - 8, d.origX + dx)),
+          y: Math.max(8, Math.min(H - d.origH - 8, d.origY + dy)),
+          w: d.origW,
+          h: d.origH,
+        };
+        naviLayoutRef.current = next;
+        applyNaviDockStyle(true, naviVisibleRef.current);
+      } else {
+        const nextW = Math.max(190, Math.min(W - d.origX - 8, d.origW + dx));
+        const nextH = Math.max(165, Math.min(H - d.origY - 8, d.origH + dy));
+        const next: NaviLayout = { x: d.origX, y: d.origY, w: nextW, h: nextH };
+        naviLayoutRef.current = next;
+        applyNaviDockStyle(true, naviVisibleRef.current);
+      }
+    };
+    const onUp = () => {
+      if (!dragStateRef.current) return;
+      dragStateRef.current = null;
+      if (naviLayoutRef.current) saveNaviLayout({ ...naviLayoutRef.current });
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [applyNaviDockStyle, saveNaviLayout]);
+
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowHelp(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, []);
+
+  const startNaviDrag = useCallback(
+    (kind: 'move' | 'resize') => (e: React.PointerEvent<HTMLElement>) => {
+      if (!naviModeCockpitRef.current) return;
+      const el = naviDockRef.current;
+      const host = el?.parentElement;
+      if (!el || !host) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const er = el.getBoundingClientRect();
+      const hr = host.getBoundingClientRect();
+      dragStateRef.current = {
+        kind,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: er.left - hr.left,
+        origY: er.top - hr.top,
+        origW: er.width,
+        origH: er.height,
+      };
     },
     [],
   );
@@ -101,6 +275,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
   const [voiceOn, setVoiceOn] = useState(config.voiceCoachEnabled);
   const [naviMode, setNaviMode] = useState<NaviDisplayMode>(config.naviDisplayMode ?? 'smartphone');
+  const [naviOrientation, setNaviOrientation] = useState<'landscape' | 'portrait'>('landscape');
   const [naviHeadingUp, setNaviHeadingUp] = useState<boolean>(config.naviHeadingUp ?? true);
   const [naviVoiceOn, setNaviVoiceOn] = useState<boolean>(config.naviVoiceEnabled ?? true);
 
@@ -149,6 +324,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       onFinish,
       getMirrorRects,
       onNaviDock: handleNaviDock,
+      onWheelAnchor: handleWheelAnchor,
+      onToggleHelp: () => setShowHelp((v) => !v),
     });
     engineRef.current = engine;
 
@@ -156,7 +333,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       engine.dispose();
       engineRef.current = null;
     };
-  }, [route, config, getMirrorRects, handleNaviDock, onFinish]);
+  }, [route, config, getMirrorRects, handleNaviDock, handleWheelAnchor, onFinish]);
 
   useEffect(() => {
     engineRef.current?.setWheelCalibration(wheelCalibration);
@@ -293,31 +470,38 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
-      {/* Live Dashboard Car Navi / Smartphone Navi (Heading-Up / North-Up + Turn-by-Turn Voice) */}
+      {/* Live Dashboard Car Navi / Smartphone Navi (draggable & resizable left of steering wheel in cockpit) */}
       {hud && (
         <div
           ref={naviDockRef}
           className="navi-dock"
           data-mode="fallback"
-          onMouseEnter={() => {
-            naviHoverRef.current = true;
-          }}
-          onMouseLeave={() => {
-            naviHoverRef.current = false;
-          }}
+          data-portrait={naviMode === 'smartphone' && naviOrientation === 'portrait' ? '1' : '0'}
         >
-        <CarNaviWidget
-          route={route}
-          vehicle={hud.vehicle}
-          guidance={hud.navGuidance}
-          mode={naviMode}
-          headingUp={naviHeadingUp}
-          voiceEnabled={naviVoiceOn}
-          onChangeMode={setNaviMode}
-          onToggleHeadingUp={() => setNaviHeadingUp((v) => !v)}
-          onToggleVoice={() => setNaviVoiceOn((v) => !v)}
-          onRepeatVoice={() => engineRef.current?.repeatNaviGuidance()}
-        />
+          <CarNaviWidget
+            route={route}
+            vehicle={hud.vehicle}
+            guidance={hud.navGuidance}
+            mode={naviMode}
+            orientation={naviOrientation}
+            headingUp={naviHeadingUp}
+            voiceEnabled={naviVoiceOn}
+            onChangeMode={setNaviMode}
+            onToggleOrientation={() => {
+              setNaviOrientation((o) => {
+                const next = o === 'landscape' ? 'portrait' : 'landscape';
+                // Reset custom box so orientation switch immediately adopts ideal proportions
+                saveNaviLayout(null);
+                return next;
+              });
+            }}
+            onToggleHeadingUp={() => setNaviHeadingUp((v) => !v)}
+            onToggleVoice={() => setNaviVoiceOn((v) => !v)}
+            onRepeatVoice={() => engineRef.current?.repeatNaviGuidance()}
+            onDragStart={startNaviDrag('move')}
+            onResizeStart={startNaviDrag('resize')}
+            onResetLayout={() => saveNaviLayout(null)}
+          />
         </div>
       )}
 
@@ -426,9 +610,9 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
-      {/* Pre-Drive Routine Checklist Card (City Car Driving inspired) */}
+      {/* Pre-Drive Routine Checklist Card (centered below AI instructor banner in cockpit view) */}
       {showPreDriveOverlay && hud && (
-        <div className="predrive-card">
+        <div className={`predrive-card ${hud.viewMode === 'cockpit' ? 'centered' : ''}`}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <strong style={{ fontSize: '0.94rem' }}>発進前チェック（クリックまたはキーで操作）</strong>
             <button
@@ -594,6 +778,158 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
+      {/* Cockpit View: Speedometer & Shift mounted INSIDE the 3D steering wheel */}
+      {hud?.viewMode === 'cockpit' && (
+        <div ref={wheelClusterRef} className="instrument-cluster wheel-cluster">
+          <div className="speed-sign-badge" title="現在の制限速度">
+            {hud?.speedLimit ?? 40}
+          </div>
+
+          <button
+            type="button"
+            className={`blinker-lamp ${leftLit ? 'lit' : ''}`}
+            style={{ border: 'none' }}
+            onClick={() => engineRef.current?.handleAction('leftBlinker')}
+            title="左ウインカー (Q / ,)"
+          >
+            <ArrowLeft size={16} />
+          </button>
+
+          <div className="speed-readout" style={{ flexDirection: 'column', alignItems: 'center', gap: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 3 }}>
+              <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
+              <span className="speed-unit">km/h</span>
+            </div>
+            {(() => {
+              const gradePct = (hud?.vehicle.roadGrade ?? 0) * 100;
+              const isUp = gradePct >= 1.5;
+              const isDown = gradePct <= -1.5;
+              return (
+                <span
+                  style={{
+                    fontSize: '0.64rem',
+                    fontFamily: 'var(--font-mono)',
+                    fontWeight: 700,
+                    color: isDown ? '#fbbf24' : isUp ? '#38bdf8' : 'var(--text-on-dark-muted)',
+                  }}
+                  title="現在の道路勾配（上り/下り）"
+                >
+                  {isUp
+                    ? `↗ ${gradePct.toFixed(1)}%`
+                    : isDown
+                      ? `↘ ${Math.abs(gradePct).toFixed(1)}%`
+                      : '→ 0%'}
+                </span>
+              );
+            })()}
+          </div>
+
+          <button
+            type="button"
+            className={`blinker-lamp ${rightLit ? 'lit' : ''}`}
+            style={{ border: 'none' }}
+            onClick={() => engineRef.current?.handleAction('rightBlinker')}
+            title="右ウインカー (E / .)"
+          >
+            <ArrowRight size={16} />
+          </button>
+
+          <div className="gear-rack wheel-gear-rack" aria-label="ATシフトレバー（1:P 2:R 3:N 4:D）">
+            {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g, idx) => (
+              <button
+                key={g}
+                type="button"
+                className={`gear-btn ${hud?.vehicle.gear === g ? 'active' : ''}`}
+                onClick={() => engineRef.current?.setGear(g)}
+                title={`シフト ${g}（キー: ${idx + 1}）`}
+              >
+                {g}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Cockpit View: Blinker / Light / Accel Key Hints between steering wheel & right side mirror */}
+      {hud?.viewMode === 'cockpit' && (
+        <div className="cockpit-key-hints" aria-label="キー操作案内">
+          <div><kbd>Q</kbd>/<kbd>,</kbd> 左 <kbd>E</kbd>/<kbd>.</kbd> 右ウインカー <kbd>O</kbd> 消灯</div>
+          <div><kbd>H</kbd> ハザード　<kbd>L</kbd> ライト　<kbd>R</kbd> ワイパー</div>
+          <div><kbd>\</kbd> 強アクセル　<kbd>]</kbd> べた踏み</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+            <span><kbd>Z</kbd>/<kbd>C</kbd> 目視　<kbd>M</kbd> 左ミラー</span>
+            <button
+              id="open-shortcut-help-btn"
+              type="button"
+              className="key-help-trigger"
+              onClick={() => setShowHelp(true)}
+              title="ショートカット一覧 (?)"
+            >
+              <kbd>?</kbd> 一覧
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Shortcut List Modal (? key) */}
+      {showHelp && (
+        <div className="modal-backdrop" onClick={() => setShowHelp(false)}>
+          <div
+            className="modal-card"
+            style={{ maxWidth: 560 }}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="キーボード・ショートカット一覧"
+          >
+            <div className="modal-header">
+              <h2>キーボード・トラックパッド ショートカット一覧</h2>
+            </div>
+            <div className="modal-body" style={{ fontSize: '0.84rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+              <div>
+                <strong>走行・アクセル・ブレーキ</strong>
+                <ul className="shortcut-list">
+                  <li><kbd>W</kbd> / <kbd>↑</kbd>：アクセル（通常）</li>
+                  <li><kbd>\</kbd>（上キー奥）：強アクセル（坂道用）</li>
+                  <li><kbd>]</kbd>：べた踏みアクセル（全開）</li>
+                  <li><kbd>S</kbd> / <kbd>↓</kbd> / <kbd>Space</kbd>：ブレーキ</li>
+                  <li><kbd>Shift</kbd>＋<kbd>W</kbd>：微速クリープ補助</li>
+                  <li><kbd>A</kbd> / <kbd>D</kbd> / <kbd>←</kbd> / <kbd>→</kbd>：ハンドル</li>
+                  <li><kbd>Shift</kbd>＋左右：精密微調整操舵</li>
+                  <li>2本指左右スワイプ：右で右／左で左操舵</li>
+                  <li><kbd>X</kbd>：ハンドルを中央に戻す</li>
+                </ul>
+              </div>
+              <div>
+                <strong>ウインカー・灯火・シフト・確認</strong>
+                <ul className="shortcut-list">
+                  <li><kbd>Q</kbd> / <kbd>,</kbd>：左ウインカー</li>
+                  <li><kbd>E</kbd> / <kbd>.</kbd>：右ウインカー</li>
+                  <li><kbd>O</kbd>：ウインカー消灯</li>
+                  <li><kbd>H</kbd>：ハザード</li>
+                  <li><kbd>L</kbd>：ライト　<kbd>R</kbd>：ワイパー</li>
+                  <li><kbd>1</kbd> P　<kbd>2</kbd> R　<kbd>3</kbd> N　<kbd>4</kbd> D　<kbd>G</kbd> 切替</li>
+                  <li><kbd>B</kbd> ベルト　<kbd>I</kbd> エンジン　<kbd>P</kbd> サイドB</li>
+                  <li><kbd>Z</kbd> / <kbd>C</kbd>：左・右目視確認　<kbd>F</kbd> クラクション</li>
+                </ul>
+                <strong style={{ display: 'block', marginTop: 8 }}>視点・ガイド</strong>
+                <ul className="shortcut-list">
+                  <li><kbd>V</kbd>：視点切替（運転席/ボンネット/俯瞰）</li>
+                  <li><kbd>Shift</kbd>+<kbd>-</kbd>：視点 近く　<kbd>Shift</kbd>+<kbd>+</kbd>：視点 引く</li>
+                  <li><kbd>M</kbd>：左サイドミラーを見る／戻す</li>
+                  <li><kbd>T</kbd>：車体透過・cm車両感覚ガイド</li>
+                  <li><kbd>?</kbd>：この一覧を表示／閉じる（<kbd>Esc</kbd>）</li>
+                </ul>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-primary" onClick={() => setShowHelp(false)}>
+                閉じる
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Instrument Cluster */}
       <div className="hud-bottom-bar">
         {/* Left: In-car switches */}
@@ -657,77 +993,89 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             <Camera size={13} /> 視点(V):{' '}
             {hud?.viewMode === 'cockpit' ? '運転席' : hud?.viewMode === 'hood' ? 'ボンネット' : '俯瞰'}
           </button>
-        </div>
-
-        {/* Center: Speedometer, Speed Limit Sign, Blinkers, AT Shift */}
-        <div className="instrument-cluster">
-          <div className="speed-sign-badge" title="現在の制限速度">
-            {hud?.speedLimit ?? 40}
-          </div>
-
           <button
             type="button"
-            className={`blinker-lamp ${leftLit ? 'lit' : ''}`}
-            style={{ border: 'none' }}
-            onClick={() => engineRef.current?.handleAction('leftBlinker')}
-            title="左ウインカー (Q / ,)"
+            className="switch-btn"
+            onClick={() => setShowHelp(true)}
+            title="キーボードショートカット一覧 (?)"
           >
-            <ArrowLeft size={18} />
+            ? キー
           </button>
+        </div>
 
-          <div className="speed-readout" style={{ flexDirection: 'column', alignItems: 'center', gap: 2 }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-              <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
-              <span className="speed-unit">km/h</span>
+        {/* Center: Speedometer, Speed Limit Sign, Blinkers, AT Shift (hidden here in cockpit view because it lives inside the steering wheel!) */}
+        {hud?.viewMode !== 'cockpit' ? (
+          <div className="instrument-cluster">
+            <div className="speed-sign-badge" title="現在の制限速度">
+              {hud?.speedLimit ?? 40}
             </div>
-            {(() => {
-              const gradePct = (hud?.vehicle.roadGrade ?? 0) * 100;
-              const isUp = gradePct >= 1.5;
-              const isDown = gradePct <= -1.5;
-              return (
-                <span
-                  style={{
-                    fontSize: '0.68rem',
-                    fontFamily: 'var(--font-mono)',
-                    fontWeight: 700,
-                    color: isDown ? '#fbbf24' : isUp ? '#38bdf8' : 'var(--text-on-dark-muted)',
-                  }}
-                  title="現在の道路勾配（上り/下り）"
+
+            <button
+              type="button"
+              className={`blinker-lamp ${leftLit ? 'lit' : ''}`}
+              style={{ border: 'none' }}
+              onClick={() => engineRef.current?.handleAction('leftBlinker')}
+              title="左ウインカー (Q / ,)"
+            >
+              <ArrowLeft size={18} />
+            </button>
+
+            <div className="speed-readout" style={{ flexDirection: 'column', alignItems: 'center', gap: 2 }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
+                <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
+                <span className="speed-unit">km/h</span>
+              </div>
+              {(() => {
+                const gradePct = (hud?.vehicle.roadGrade ?? 0) * 100;
+                const isUp = gradePct >= 1.5;
+                const isDown = gradePct <= -1.5;
+                return (
+                  <span
+                    style={{
+                      fontSize: '0.68rem',
+                      fontFamily: 'var(--font-mono)',
+                      fontWeight: 700,
+                      color: isDown ? '#fbbf24' : isUp ? '#38bdf8' : 'var(--text-on-dark-muted)',
+                    }}
+                    title="現在の道路勾配（上り/下り）"
+                  >
+                    {isUp
+                      ? `↗ 上り ${gradePct.toFixed(1)}%`
+                      : isDown
+                        ? `↘ 下り ${Math.abs(gradePct).toFixed(1)}%`
+                        : '→ 平坦 0%'}
+                  </span>
+                );
+              })()}
+            </div>
+
+            <button
+              type="button"
+              className={`blinker-lamp ${rightLit ? 'lit' : ''}`}
+              style={{ border: 'none' }}
+              onClick={() => engineRef.current?.handleAction('rightBlinker')}
+              title="右ウインカー (E / .)"
+            >
+              <ArrowRight size={18} />
+            </button>
+
+            <div className="gear-rack" aria-label="ATシフトレバー（1:P 2:R 3:N 4:D）">
+              {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g, idx) => (
+                <button
+                  key={g}
+                  type="button"
+                  className={`gear-btn ${hud?.vehicle.gear === g ? 'active' : ''}`}
+                  onClick={() => engineRef.current?.setGear(g)}
+                  title={`シフト ${g}（キー: ${idx + 1}）`}
                 >
-                  {isUp
-                    ? `↗ 上り ${gradePct.toFixed(1)}%`
-                    : isDown
-                      ? `↘ 下り ${Math.abs(gradePct).toFixed(1)}%`
-                      : '→ 平坦 0%'}
-                </span>
-              );
-            })()}
+                  {g}
+                </button>
+              ))}
+            </div>
           </div>
-
-          <button
-            type="button"
-            className={`blinker-lamp ${rightLit ? 'lit' : ''}`}
-            style={{ border: 'none' }}
-            onClick={() => engineRef.current?.handleAction('rightBlinker')}
-            title="右ウインカー (E / .)"
-          >
-            <ArrowRight size={18} />
-          </button>
-
-          <div className="gear-rack" aria-label="ATシフトレバー（1:P 2:R 3:N 4:D）">
-            {(['P', 'R', 'N', 'D'] as GearPosition[]).map((g, idx) => (
-              <button
-                key={g}
-                type="button"
-                className={`gear-btn ${hud?.vehicle.gear === g ? 'active' : ''}`}
-                onClick={() => engineRef.current?.setGear(g)}
-                title={`シフト ${g}（キー: ${idx + 1}）`}
-              >
-                {g}
-              </button>
-            ))}
-          </div>
-        </div>
+        ) : (
+          <div style={{ flex: 1 }} />
+        )}
 
         {/* Right: Trackpad Precision Steering Slider + Pedal Telemetry */}
         <div className="pedal-telemetry">

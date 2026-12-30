@@ -85,17 +85,21 @@ export class CockpitAndMirrors {
     this.vehicleGroup.add(this.headlightRight, this.headlightRight.target);
 
     // Rear-facing cameras for live mirrors (mounted at the physical door mirrors, follow car heading & pitch)
-    this.leftMirrorCam = new THREE.PerspectiveCamera(40, 1.6, 0.3, 140);
-    this.leftMirrorCam.position.copy(this.doorMirrorLocal.left);
-    this.leftMirrorCam.rotation.y = Math.PI + 0.16; // slightly angled outward left
+    // Wider convex-mirror FOV and slight downward angle so road, curb, cyclists & rear traffic stay clearly visible
+    this.leftMirrorCam = new THREE.PerspectiveCamera(56, 1.6, 0.3, 160);
+    this.leftMirrorCam.position.set(-hw - 0.16, spec.eyeHeight - 0.24, -0.58);
+    this.leftMirrorCam.rotation.order = 'YXZ';
+    this.leftMirrorCam.rotation.set(-0.08, Math.PI + 0.09, 0);
 
-    this.centerMirrorCam = new THREE.PerspectiveCamera(40, 280 / 82, 0.3, 160);
+    this.centerMirrorCam = new THREE.PerspectiveCamera(44, 280 / 82, 0.3, 180);
     this.centerMirrorCam.position.set(0, spec.eyeHeight + 0.08, 0.4);
-    this.centerMirrorCam.rotation.y = Math.PI;
+    this.centerMirrorCam.rotation.order = 'YXZ';
+    this.centerMirrorCam.rotation.set(-0.03, Math.PI, 0);
 
-    this.rightMirrorCam = new THREE.PerspectiveCamera(40, 1.6, 0.3, 140);
-    this.rightMirrorCam.position.copy(this.doorMirrorLocal.right);
-    this.rightMirrorCam.rotation.y = Math.PI - 0.16; // slightly angled outward right
+    this.rightMirrorCam = new THREE.PerspectiveCamera(56, 1.6, 0.3, 160);
+    this.rightMirrorCam.position.set(hw + 0.16, spec.eyeHeight - 0.24, -0.58);
+    this.rightMirrorCam.rotation.order = 'YXZ';
+    this.rightMirrorCam.rotation.set(-0.08, Math.PI - 0.09, 0);
 
     this.vehicleGroup.add(this.leftMirrorCam, this.centerMirrorCam, this.rightMirrorCam);
 
@@ -567,6 +571,44 @@ export class CockpitAndMirrors {
       camera.fov = targetFov;
       camera.updateProjectionMatrix();
     }
+
+    // Adapt side mirror cameras to driver viewpoint (zoom, head-look, and mirror glance)
+    // so the road lane, curb, cyclists, and following cars are always clearly framed.
+    const leftYaw = Math.PI + 0.08 - 0.03 * zf + (lookOffset < 0 ? 0.06 * Math.abs(lookOffset) : 0) + 0.03 * gf;
+    const rightYaw = Math.PI - 0.08 + 0.03 * zf - (lookOffset > 0 ? 0.06 * Math.abs(lookOffset) : 0);
+    const sidePitch = -0.08 - 0.02 * zf - 0.02 * gf;
+    const sideFov = 56 + 8 * zf + 4 * gf;
+    this.leftMirrorCam.rotation.set(sidePitch, leftYaw, 0);
+    this.rightMirrorCam.rotation.set(sidePitch, rightYaw, 0);
+    if (Math.abs(this.leftMirrorCam.fov - sideFov) > 0.1) {
+      this.leftMirrorCam.fov = sideFov;
+      this.rightMirrorCam.fov = sideFov;
+      this.leftMirrorCam.updateProjectionMatrix();
+      this.rightMirrorCam.updateProjectionMatrix();
+    }
+  }
+
+  /**
+   * Screen-space anchor of the steering wheel center so the speedometer & shift readout
+   * can be rendered cleanly inside the wheel rim in cockpit view.
+   */
+  public getSteeringWheelAnchor(
+    camera: THREE.PerspectiveCamera,
+    viewMode: CameraViewMode,
+    widthPx: number,
+    heightPx: number,
+  ): { x: number; y: number; scale: number; visible: boolean } {
+    if (viewMode !== 'cockpit') return { x: 0, y: 0, scale: 1, visible: false };
+    const driverX = Math.min(0.4, this.spec.width * 0.23);
+    const local = new THREE.Vector3(driverX, this.spec.eyeHeight - 0.3, -0.34);
+    this.vehicleGroup.updateMatrixWorld(true);
+    const world = this.vehicleGroup.localToWorld(local);
+    const ndc = world.clone().project(camera);
+    const x = (ndc.x * 0.5 + 0.5) * widthPx;
+    const y = (-ndc.y * 0.5 + 0.5) * heightPx;
+    const visible = ndc.z < 1 && ndc.x > -0.95 && ndc.x < 1.0 && ndc.y > -1.05 && ndc.y < 0.9 && this.glanceVis < 0.35;
+    const scale = Math.max(0.72, Math.min(1.0, 1.0 - this.zoomVis * 0.28));
+    return { x, y, scale, visible };
   }
 
   /**
@@ -588,9 +630,7 @@ export class CockpitAndMirrors {
     const x = (ndc.x * 0.5 + 0.5) * widthPx;
     const y = (-ndc.y * 0.5 + 0.5) * heightPx;
     const inView = ndc.z < 1 && ndc.x > -1.05 && ndc.x < 1.05 && ndc.y > -1.4 && ndc.y < 1.05;
-    // Reference distance = driver's eye at default zoom; shrink as the viewpoint is pulled back
     const fovScale = Math.tan((64 * Math.PI) / 360) / Math.tan((camera.fov * Math.PI) / 360);
-    // Real dash-mounted screens look compact: 0.68x at the driver's eye, shrinking as the view is pulled back
     const scale = Math.max(0.45, Math.min(0.68, (0.53 / Math.max(0.3, dist)) * fovScale));
     return { x, y, scale, visible: inView && this.glanceVis < 0.35 };
   }
