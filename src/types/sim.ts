@@ -72,8 +72,10 @@ export interface RouteSample {
   lat: number;
   lng: number;
   x: number; // local meters east (+X)
+  y: number; // elevation meters relative to route start
   z: number; // local meters south (+Z in Three.js right-handed ENU->XZ)
   heading: number; // radians, 0 = -Z (North), +PI/2 = +X (East)
+  grade: number; // road slope dy/ds (+ uphill, - downhill; e.g. 0.06 = 6% uphill)
   roadWidth: number; // total paved carriageway width in meters
   lanes: number; // total lanes (both directions)
   speedLimit: number; // km/h
@@ -100,8 +102,10 @@ export interface RouteFeature {
   lat: number;
   lng: number;
   x: number;
+  y?: number;
   z: number;
   heading: number;
+  grade?: number;
   label: string;
   description?: string;
   crossRoadAngle?: number;
@@ -110,6 +114,7 @@ export interface RouteFeature {
 export interface BuildingFootprint {
   id: string;
   x: number;
+  y?: number;
   z: number;
   width: number;
   depth: number;
@@ -240,6 +245,7 @@ export interface ControlInputState {
 
 export interface VehicleState {
   x: number;
+  y?: number;
   z: number;
   heading: number; // radians, 0 = -Z (North), +PI/2 = +X (East)
   speed: number; // m/s (signed: negative in R)
@@ -256,6 +262,8 @@ export interface VehicleState {
   lateralAccel: number;
   longitudinalAccel: number;
   pitch: number; // nose dive on braking
+  roadPitch?: number; // road slope pitch radians (+ uphill, - downhill)
+  roadGrade?: number; // road grade dy/ds (0.06 = 6% uphill)
   wheelSteerVisual: number; // steering wheel radians
 }
 
@@ -287,8 +295,10 @@ export interface TrafficAgent {
   id: string;
   kind: AgentKind;
   x: number;
+  y?: number;
   z: number;
   heading: number;
+  grade?: number;
   s: number;
   d: number; // + right of route center, - left of route center
   speed: number; // m/s

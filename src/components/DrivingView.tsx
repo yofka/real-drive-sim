@@ -528,9 +528,33 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             <ArrowLeft size={18} />
           </button>
 
-          <div className="speed-readout">
-            <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
-            <span className="speed-unit">km/h</span>
+          <div className="speed-readout" style={{ flexDirection: 'column', alignItems: 'center', gap: 2 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
+              <span className={`speed-val ${isOverSpeed ? 'overspeed' : ''}`}>{speedKmh}</span>
+              <span className="speed-unit">km/h</span>
+            </div>
+            {(() => {
+              const gradePct = (hud?.vehicle.roadGrade ?? 0) * 100;
+              const isUp = gradePct >= 1.5;
+              const isDown = gradePct <= -1.5;
+              return (
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontFamily: 'var(--font-mono)',
+                    fontWeight: 700,
+                    color: isDown ? '#fbbf24' : isUp ? '#38bdf8' : 'var(--text-on-dark-muted)',
+                  }}
+                  title="現在の道路勾配（上り/下り）"
+                >
+                  {isUp
+                    ? `↗ 上り ${gradePct.toFixed(1)}%`
+                    : isDown
+                      ? `↘ 下り ${Math.abs(gradePct).toFixed(1)}%`
+                      : '→ 平坦 0%'}
+                </span>
+              );
+            })()}
           </div>
 
           <button

@@ -869,6 +869,29 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
               </div>
             </div>
             <div className="stat-chips">
+              {(() => {
+                const segSamples = route.samples.filter(
+                  (s) => s.s >= config.segmentStartS && s.s <= config.segmentEndS,
+                );
+                let minY = 0;
+                let maxY = 0;
+                let maxGrade = 0;
+                if (segSamples.length > 0) {
+                  minY = segSamples[0].y ?? 0;
+                  maxY = minY;
+                  for (const s of segSamples) {
+                    const y = s.y ?? 0;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    if (Math.abs(s.grade ?? 0) > maxGrade) maxGrade = Math.abs(s.grade ?? 0);
+                  }
+                }
+                return (
+                  <span className="stat-chip" title="選択区間の高低差と最大勾配">
+                    高低差 {Math.round(maxY - minY)}m（最大 {(maxGrade * 100).toFixed(1)}%）
+                  </span>
+                );
+              })()}
               <span className="stat-chip">
                 信号 {segmentFeatures.filter((f) => f.kind === 'traffic_signal').length}
               </span>

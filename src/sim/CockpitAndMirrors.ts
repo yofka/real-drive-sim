@@ -401,9 +401,11 @@ export class CockpitAndMirrors {
     lookOffset: number,
     autoCameraLookOnSteer: boolean,
   ): void {
-    this.vehicleGroup.position.set(state.x, 0, state.z);
-    this.vehicleGroup.rotation.y = -state.heading;
-    this.vehicleGroup.rotation.x = state.pitch;
+    const vehY = state.y ?? 0;
+    const roadPitch = state.roadPitch ?? 0;
+    this.vehicleGroup.position.set(state.x, vehY, state.z);
+    this.vehicleGroup.rotation.order = 'YXZ';
+    this.vehicleGroup.rotation.set(roadPitch + state.pitch, -state.heading, 0);
 
     // Steering wheel & wipers
     this.steeringWheel.rotation.z = -state.wheelSteerVisual;
@@ -433,31 +435,31 @@ export class CockpitAndMirrors {
     this.cockpitGroup.visible = viewMode === 'cockpit';
     this.exteriorGroup.visible = viewMode === 'chase';
 
-    // Position main camera
+    // Position main camera (tilts naturally with uphill/downhill roadPitch!)
     const driverX = Math.min(0.4, this.spec.width * 0.23);
     const yawLook = -lookOffset * 1.05 + (autoCameraLookOnSteer ? -state.steerAngle * 0.35 : 0);
 
     if (viewMode === 'cockpit') {
       const localPos = new THREE.Vector3(driverX, this.spec.eyeHeight, 0.08);
       localPos.applyAxisAngle(new THREE.Vector3(0, 1, 0), -state.heading);
-      camera.position.set(state.x + localPos.x, this.spec.eyeHeight, state.z + localPos.z);
+      camera.position.set(state.x + localPos.x, vehY + this.spec.eyeHeight, state.z + localPos.z);
       camera.rotation.order = 'YXZ';
-      camera.rotation.set(state.pitch - 0.04, -state.heading + yawLook, 0);
+      camera.rotation.set(roadPitch + state.pitch - 0.04, -state.heading + yawLook, 0);
     } else if (viewMode === 'hood') {
       const localPos = new THREE.Vector3(0, this.spec.eyeHeight + 0.05, -0.55);
       localPos.applyAxisAngle(new THREE.Vector3(0, 1, 0), -state.heading);
-      camera.position.set(state.x + localPos.x, this.spec.eyeHeight + 0.05, state.z + localPos.z);
+      camera.position.set(state.x + localPos.x, vehY + this.spec.eyeHeight + 0.05, state.z + localPos.z);
       camera.rotation.order = 'YXZ';
-      camera.rotation.set(-0.05, -state.heading + yawLook, 0);
+      camera.rotation.set(roadPitch - 0.05, -state.heading + yawLook, 0);
     } else {
-      // Chase / overhead view (great for verifying car width!)
+      // Chase / overhead view (follows hill elevation!)
       const backDist = this.spec.length + 3.2;
       const localPos = new THREE.Vector3(0, 3.2, backDist);
       localPos.applyAxisAngle(new THREE.Vector3(0, 1, 0), -state.heading);
-      camera.position.set(state.x + localPos.x, 3.2, state.z + localPos.z);
+      camera.position.set(state.x + localPos.x, vehY + 3.2 - Math.sin(roadPitch) * backDist, state.z + localPos.z);
       camera.lookAt(
         state.x + Math.sin(state.heading) * 14,
-        1.0,
+        vehY + 1.0 + Math.sin(roadPitch) * 14,
         state.z - Math.cos(state.heading) * 14,
       );
     }

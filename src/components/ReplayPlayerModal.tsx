@@ -108,7 +108,13 @@ export const ReplayPlayerModal: React.FC<ReplayPlayerModalProps> = ({
       }
 
       const frame = clip.frames[frameIdxRef.current] ?? clip.frames[0];
-      playerGroup.position.set(frame.x, 0, frame.z);
+      const frameSmp = route.samples.reduce((best, s) =>
+        Math.hypot(s.x - frame.x, s.z - frame.z) < Math.hypot(best.x - frame.x, best.z - frame.z) ? s : best,
+      );
+      const fy = frameSmp.y ?? 0;
+      ground.position.y = fy - 4.0;
+
+      playerGroup.position.set(frame.x, fy, frame.z);
       playerGroup.rotation.y = -frame.heading;
 
       // Sync snapshot agents
@@ -127,7 +133,7 @@ export const ReplayPlayerModal: React.FC<ReplayPlayerModalProps> = ({
           agentMeshes.set(a.id, mesh);
           scene.add(mesh);
         }
-        mesh.position.set(a.x, 0.78, a.z);
+        mesh.position.set(a.x, fy + 0.78, a.z);
         mesh.rotation.y = -a.heading;
       }
       for (const [id, mesh] of agentMeshes.entries()) {
@@ -140,13 +146,13 @@ export const ReplayPlayerModal: React.FC<ReplayPlayerModalProps> = ({
       if (viewModeRef.current === 'overhead') {
         camera.position.set(
           frame.x - Math.sin(frame.heading) * 9,
-          14.5,
+          fy + 14.5,
           frame.z + Math.cos(frame.heading) * 9,
         );
-        camera.lookAt(frame.x + Math.sin(frame.heading) * 4, 0.5, frame.z - Math.cos(frame.heading) * 4);
+        camera.lookAt(frame.x + Math.sin(frame.heading) * 4, fy + 0.5, frame.z - Math.cos(frame.heading) * 4);
       } else {
-        camera.position.set(frame.x, spec.eyeHeight + 0.2, frame.z);
-        camera.lookAt(frame.x + Math.sin(frame.heading) * 18, 1.0, frame.z - Math.cos(frame.heading) * 18);
+        camera.position.set(frame.x, fy + spec.eyeHeight + 0.2, frame.z);
+        camera.lookAt(frame.x + Math.sin(frame.heading) * 18, fy + 1.0, frame.z - Math.cos(frame.heading) * 18);
       }
 
       renderer.render(scene, camera);

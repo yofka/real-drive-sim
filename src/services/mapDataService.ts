@@ -14,9 +14,10 @@ import {
   sampleRouteAtS,
 } from './geoProjection';
 import { generateJapaneseRoadsideBuildings } from './presetRoutes';
+import { enrichRouteWithRealElevation } from './elevationService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v1';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v2';
 
 export interface GeocodeResult {
   label: string;
@@ -321,6 +322,7 @@ export async function fetchRealOsmRoute(
   });
 
   const samples = resamplePolyline(rawPoints, origin, 4);
+  await enrichRouteWithRealElevation(samples, onProgress);
   const totalLen = samples[samples.length - 1]?.s ?? route0.distance;
 
   const features: RouteFeature[] = [];
@@ -359,8 +361,10 @@ export async function fetchRealOsmRoute(
       lat: smp.lat,
       lng: smp.lng,
       x: smp.x,
+      y: smp.y,
       z: smp.z,
       heading: smp.heading,
+      grade: smp.grade,
       label: `${st.name || '交差点'} を${isLeft ? '左折' : '右折'}`,
       description: isLeft
         ? '左ウインカー30m手前・左後方自転車の巻き込み確認。'
@@ -399,8 +403,10 @@ export async function fetchRealOsmRoute(
       lat: smp.lat,
       lng: smp.lng,
       x: smp.x,
+      y: smp.y,
       z: smp.z,
       heading: smp.heading,
+      grade: smp.grade,
       label:
         kind === 'traffic_signal'
           ? '信号交差点（OSM実データ）'
@@ -424,8 +430,10 @@ export async function fetchRealOsmRoute(
         lat: smp.lat,
         lng: smp.lng,
         x: smp.x,
+        y: smp.y,
         z: smp.z,
         heading: smp.heading,
+        grade: smp.grade,
         label: kind === 'traffic_signal' ? '交差点 信号機' : '住宅街 一時停止',
       });
     }
@@ -441,8 +449,10 @@ export async function fetchRealOsmRoute(
     lat: endSmp.lat,
     lng: endSmp.lng,
     x: endSmp.x,
+    y: endSmp.y,
     z: endSmp.z,
     heading: endSmp.heading,
+    grade: endSmp.grade,
     label: `${endLabel} 到着・左幅寄せポイント`,
     description: '左ウインカーを出して安全に左端へ停車してください。',
   });
@@ -458,12 +468,14 @@ export async function fetchRealOsmRoute(
     let nearestDist = Infinity;
     let nearestHeading = 0;
     let nearestWidth = 6;
+    let nearestY = 0;
     for (let i = 0; i < samples.length; i += 4) {
       const d = Math.hypot(samples[i].x - loc.x, samples[i].z - loc.z);
       if (d < nearestDist) {
         nearestDist = d;
         nearestHeading = samples[i].heading;
         nearestWidth = samples[i].roadWidth;
+        nearestY = samples[i].y ?? 0;
       }
     }
     if (nearestDist > 42 || nearestDist < nearestWidth / 2 + 4.5) continue;
@@ -484,9 +496,10 @@ export async function fetchRealOsmRoute(
     osmBuildings.push({
       id: `osm_b_${el.id}`,
       x: loc.x,
+      y: nearestY,
       z: loc.z,
-      width: kind === 'school' ? 18 : 9 + (el.id % 6),
-      depth: kind === 'school' ? 11 : 7 + (el.id % 5),
+      width: kind === 'school' ? 10 : 7 + (el.id % 5),
+      depth: kind === 'school' ? 18 : 9 + (el.id % 6),
       height,
       rotation: -nearestHeading,
       kind,

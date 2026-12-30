@@ -72,4 +72,50 @@ describe('VehiclePhysics', () => {
     expect(kei.spec.width).toBeLessThan(minivan.spec.width);
     expect(kei.spec.minTurnRadius).toBeLessThan(minivan.spec.minTurnRadius);
   });
+
+  it('applies gravity on steep Yokohama uphill and downhill grades', () => {
+    const makeSlopedSamples = (grade: number) =>
+      Array.from({ length: 60 }, (_, idx) => {
+        const s = idx * 4;
+        return {
+          s,
+          lat: 35.45,
+          lng: 139.63,
+          x: 0,
+          y: s * grade,
+          z: -s,
+          heading: 0,
+          grade,
+          roadWidth: 7,
+          lanes: 2,
+          speedLimit: 40,
+          category: 'residential' as const,
+          yellowCenterLine: false,
+          hasSidewalk: true,
+          curvature: 0,
+        };
+      });
+
+    // -7% downhill: coasting with zero throttle naturally accelerates the car
+    const downhillSamples = makeSlopedSamples(-0.07);
+    const downCar = new VehiclePhysics('compact', 'clear', downhillSamples, 16, false);
+    downCar.state.speed = 6.0; // 21.6 km/h
+    for (let i = 0; i < 150; i++) {
+      downCar.step(0.02, NEUTRAL_INPUT, downhillSamples);
+    }
+    expect(downCar.state.speed).toBeGreaterThan(7.0);
+    expect(downCar.state.roadGrade).toBeCloseTo(-0.07, 2);
+    expect(downCar.state.roadPitch).toBeLessThan(-0.04);
+
+    // +7% uphill: coasting decelerates faster, and AT hill-start assist prevents rollback in D
+    const uphillSamples = makeSlopedSamples(0.07);
+    const upCar = new VehiclePhysics('compact', 'clear', uphillSamples, 16, false);
+    upCar.state.speed = 6.0;
+    for (let i = 0; i < 200; i++) {
+      upCar.step(0.02, NEUTRAL_INPUT, uphillSamples);
+    }
+    expect(upCar.state.speed).toBeLessThan(3.5);
+    expect(upCar.state.speed).toBeGreaterThanOrEqual(0);
+    expect(upCar.state.roadPitch).toBeGreaterThan(0.04);
+  });
 });

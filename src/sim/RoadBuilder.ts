@@ -121,13 +121,14 @@ function buildRibbonGeometry(
     const rxPos = smp.x + rx * rOff;
     const rzPos = smp.z + rz * rOff;
 
+    const baseY = (smp.y ?? 0) + y;
     const vIdx = i * 2;
     positions[vIdx * 3] = lx;
-    positions[vIdx * 3 + 1] = y;
+    positions[vIdx * 3 + 1] = baseY;
     positions[vIdx * 3 + 2] = lz;
 
     positions[(vIdx + 1) * 3] = rxPos;
-    positions[(vIdx + 1) * 3 + 1] = y;
+    positions[(vIdx + 1) * 3 + 1] = baseY;
     positions[(vIdx + 1) * 3 + 2] = rzPos;
 
     normals[vIdx * 3 + 1] = 1;
@@ -300,7 +301,7 @@ export class RoadBuilder {
         const offset = smp.roadWidth / 2 + (smp.hasSidewalk ? 1.85 : 0.55);
 
         const poleGroup = new THREE.Group();
-        poleGroup.position.set(smp.x + rx * side * offset, 0, smp.z + rz * side * offset);
+        poleGroup.position.set(smp.x + rx * side * offset, smp.y ?? 0, smp.z + rz * side * offset);
         poleGroup.rotation.y = -smp.heading;
 
         const pole = new THREE.Mesh(poleGeo, poleMat);
@@ -323,8 +324,9 @@ export class RoadBuilder {
         const { rx, rz } = rightFromHeading(smp.heading);
         const offset = smp.roadWidth / 2 + 0.12;
         const g = new THREE.Group();
-        g.position.set(smp.x - rx * offset, 0, smp.z - rz * offset);
-        g.rotation.y = -smp.heading;
+        g.position.set(smp.x - rx * offset, smp.y ?? 0, smp.z - rz * offset);
+        g.rotation.order = 'YXZ';
+        g.rotation.set(Math.atan(smp.grade ?? 0), -smp.heading, 0);
         const p = new THREE.Mesh(railPostGeo, whiteGuardMat);
         p.position.y = 0.4;
         const bar = new THREE.Mesh(railBarGeo, whiteGuardMat);
@@ -359,15 +361,16 @@ export class RoadBuilder {
       const f = features[idx];
       if (f.s < minS || f.s > maxS) continue;
 
-      // Nearest sample road width
+      // Nearest sample road width & elevation
       const nearest = samples.reduce((best, s) =>
         Math.abs(s.s - f.s) < Math.abs(best.s - f.s) ? s : best,
       );
       const rw = nearest.roadWidth;
 
       const anchor = new THREE.Group();
-      anchor.position.set(f.x, 0, f.z);
-      anchor.rotation.y = -f.heading;
+      anchor.position.set(f.x, nearest.y ?? 0, f.z);
+      anchor.rotation.order = 'YXZ';
+      anchor.rotation.set(Math.atan(nearest.grade ?? 0), -f.heading, 0);
 
       if (f.kind === 'stop_sign' || f.kind === 'traffic_signal' || f.kind === 'turn_left' || f.kind === 'turn_right') {
         // Add perpendicular crossing street stub for authentic intersection feel

@@ -41,6 +41,7 @@ export class VehiclePhysics {
 
     this.state = {
       x: world.x,
+      y: world.y ?? 0,
       z: world.z,
       heading: world.heading,
       speed: 0,
@@ -57,6 +58,8 @@ export class VehiclePhysics {
       lateralAccel: 0,
       longitudinalAccel: 0,
       pitch: 0,
+      roadPitch: Math.atan(world.grade ?? 0),
+      roadGrade: world.grade ?? 0,
       wheelSteerVisual: 0,
     };
   }
@@ -102,6 +105,13 @@ export class VehiclePhysics {
     const clampedDt = Math.min(0.05, Math.max(0.001, dt));
     const prevSpeed = this.state.speed;
 
+    // Sample current slope at vehicle s for realistic hill gravity physics!
+    const currentFrenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
+    const roadGrade = currentFrenet.sample.grade ?? 0;
+    const slopeRad = Math.atan(roadGrade);
+    // Longitudinal gravity component along road: uphill (+grade) pulls back, downhill (-grade) pushes forward
+    const gravityAccel = -9.81 * Math.sin(slopeRad);
+
     // 1. Speed-sensitive steering response (easier precision at 50km/h, full lock at low speeds)
     const speedKmh = Math.abs(this.state.speed) * 3.6;
     const speedSteerScale = Math.max(0.42, 1 - speedKmh / 115);
@@ -119,7 +129,7 @@ export class VehiclePhysics {
       }
     }
 
-    // 2. Longitudinal acceleration (AT creep + progressive pedal + rain grip)
+    // 2. Longitudinal acceleration (AT creep + progressive pedal + rain grip + hill gravity)
     const rainGrip = this.weather === 'rain' ? 0.77 : 1.0; // ~1.3x longer braking distance in rain
     let accel = 0;
 
@@ -142,7 +152,7 @@ export class VehiclePhysics {
           const speedFactor = Math.max(0.25, 1 - Math.max(0, this.state.speed) / MAX_FORWARD_MS);
           accel += throttleCurve * this.spec.maxAccel * speedFactor;
         } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed < CREEP_SPEED_D_MS) {
-          // Authentic AT creep (~6 km/h equilibrium in D)
+          // Authentic AT creep (~6 km/h on flat; naturally weaker on steep hills!)
           accel += 0.24 + 1.45 * (1 - Math.max(0, this.state.speed) / CREEP_SPEED_D_MS);
         }
       } else if (this.state.gear === 'R') {
@@ -151,6 +161,11 @@ export class VehiclePhysics {
         } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed > CREEP_SPEED_R_MS) {
           accel -= 0.24 + 1.3 * (1 - Math.max(0, -this.state.speed) / Math.abs(CREEP_SPEED_R_MS));
         }
+      }
+
+      // Apply authentic hill gravity (unless holding foot brake at standstill)
+      if (brakeCurve < 0.08 || Math.abs(this.state.speed) > 0.2) {
+        accel += gravityAccel;
       }
 
       // Rolling resistance + aerodynamic drag
@@ -170,7 +185,7 @@ export class VehiclePhysics {
         }
       }
 
-      // Prevent unintended rollback against selected gear
+      // Modern AT Hill-Start Assist prevents dangerous unintended rollback against selected gear
       if (this.state.gear === 'D' && nextSpeed < 0) nextSpeed = 0;
       if (this.state.gear === 'R' && nextSpeed > 0) nextSpeed = 0;
       this.state.speed = Math.max(MAX_REVERSE_MS, Math.min(MAX_FORWARD_MS, nextSpeed));
@@ -190,10 +205,16 @@ export class VehiclePhysics {
     const targetPitch = Math.max(-0.045, Math.min(0.03, this.state.longitudinalAccel * 0.006));
     this.state.pitch += (targetPitch - this.state.pitch) * Math.min(1, clampedDt * 8);
 
-    // 5. Project back onto route Frenet coordinates (s, d)
+    // 5. Project back onto route Frenet coordinates (s, d) and sync elevation y + smooth road pitch
     const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
     this.state.s = frenet.s;
     this.state.d = frenet.d;
+    this.state.y = frenet.sample.y ?? 0;
+    this.state.roadGrade = frenet.sample.grade ?? 0;
+    const targetRoadPitch = Math.atan(this.state.roadGrade);
+    this.state.roadPitch =
+      (this.state.roadPitch ?? targetRoadPitch) +
+      (targetRoadPitch - (this.state.roadPitch ?? targetRoadPitch)) * Math.min(1, clampedDt * 7);
   }
 
   /**

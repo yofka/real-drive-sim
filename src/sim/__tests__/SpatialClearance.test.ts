@@ -12,8 +12,10 @@ const SAMPLE_NARROW: RouteSample = {
   lat: 35.66,
   lng: 139.54,
   x: 0,
+  y: 0,
   z: -100,
   heading: 0,
+  grade: 0,
   roadWidth: 5.4, // halfRoad = 2.7m
   lanes: 2,
   speedLimit: 30,

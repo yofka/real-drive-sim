@@ -188,59 +188,109 @@ export class SceneryBuilder {
   }
 
   private buildGroundWithGsiTiles(route: RouteData, startS: number, endS: number): void {
-    const active = route.samples.filter((s) => s.s >= startS - 100 && s.s <= endS + 150);
+    const active = route.samples.filter((s) => s.s >= startS - 120 && s.s <= endS + 180);
+    if (active.length < 2) return;
     const mid = active[Math.floor(active.length / 2)] ?? route.samples[0];
 
-    // Base large ground plane so there's never any void
+    let minY = Infinity;
+    for (const s of active) {
+      if ((s.y ?? 0) < minY) minY = s.y ?? 0;
+    }
+    if (!Number.isFinite(minY)) minY = 0;
+
+    // 1. Wide sloped 3D hillside terrain ribbon flanking the road (follows exact elevation!)
+    const n = active.length;
+    const halfSpan = 135;
+    const pos = new Float32Array(n * 2 * 3);
+    const norm = new Float32Array(n * 2 * 3);
+    const idxArr: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const s = active[i];
+      const rx = Math.cos(s.heading);
+      const rz = Math.sin(s.heading);
+      const ty = (s.y ?? 0) - 0.16;
+      const v = i * 2;
+      pos[v * 3] = s.x - rx * halfSpan;
+      pos[v * 3 + 1] = ty;
+      pos[v * 3 + 2] = s.z - rz * halfSpan;
+      pos[(v + 1) * 3] = s.x + rx * halfSpan;
+      pos[(v + 1) * 3 + 1] = ty;
+      pos[(v + 1) * 3 + 2] = s.z + rz * halfSpan;
+      norm[v * 3 + 1] = 1;
+      norm[(v + 1) * 3 + 1] = 1;
+      if (i < n - 1) {
+        idxArr.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
+      }
+    }
+    const terrainGeo = new THREE.BufferGeometry();
+    terrainGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    terrainGeo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    terrainGeo.setIndex(idxArr);
+    terrainGeo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      color: 0x62735c,
+      roughness: 0.96,
+      side: THREE.DoubleSide,
+    });
+    this.group.add(new THREE.Mesh(terrainGeo, terrainMat));
+
+    // 2. Far-horizon base ground plane safely below lowest valley so valleys never clip!
     const baseGround = new THREE.Mesh(
       new THREE.PlaneGeometry(4000, 4000),
-      new THREE.MeshStandardMaterial({ color: 0x5c6b57, roughness: 0.96 }),
+      new THREE.MeshStandardMaterial({ color: 0x566651, roughness: 0.96 }),
     );
     baseGround.rotation.x = -Math.PI / 2;
-    baseGround.position.set(mid.x, -0.08, mid.z);
+    baseGround.position.set(mid.x, minY - 6.0, mid.z);
     this.group.add(baseGround);
 
-    // Attempt loading a 3x3 grid of free GSI Seamless Aerial Photo tiles centered near the route segment
-    // (Gracefully ignored if offline/blocked)
-    const zoom = 16;
-    const { tx, ty } = latLngToTile(mid.lat, mid.lng, zoom);
-    const metersPerTile =
-      (Math.cos((mid.lat * Math.PI) / 180) * 40075016.686) / Math.pow(2, zoom);
-    const loader = new THREE.TextureLoader();
-    loader.setCrossOrigin('anonymous');
+    // 3. On mostly flat routes, also project GSI Seamless Aerial Photo tiles
+    let maxY = -Infinity;
+    for (const s of active) {
+      if ((s.y ?? 0) > maxY) maxY = s.y ?? 0;
+    }
+    const isNearlyFlat = maxY - minY < 2.2;
+    if (isNearlyFlat) {
+      const zoom = 16;
+      const { tx, ty } = latLngToTile(mid.lat, mid.lng, zoom);
+      const metersPerTile =
+        (Math.cos((mid.lat * Math.PI) / 180) * 40075016.686) / Math.pow(2, zoom);
+      const loader = new THREE.TextureLoader();
+      loader.setCrossOrigin('anonymous');
 
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const url = `https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/${zoom}/${tx + dx}/${ty + dy}.jpg`;
-        const tileMat = new THREE.MeshStandardMaterial({
-          color: 0x70806c,
-          roughness: 0.95,
-        });
-        const tileMesh = new THREE.Mesh(
-          new THREE.PlaneGeometry(metersPerTile, metersPerTile),
-          tileMat,
-        );
-        tileMesh.rotation.x = -Math.PI / 2;
-        tileMesh.position.set(
-          mid.x + dx * metersPerTile,
-          -0.04,
-          mid.z + dy * metersPerTile,
-        );
-        this.group.add(tileMesh);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const url = `https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/${zoom}/${tx + dx}/${ty + dy}.jpg`;
+          const tileMat = new THREE.MeshStandardMaterial({
+            color: 0x70806c,
+            roughness: 0.95,
+          });
+          const tileMesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(metersPerTile, metersPerTile),
+            tileMat,
+          );
+          tileMesh.rotation.x = -Math.PI / 2;
+          tileMesh.position.set(
+            mid.x + dx * metersPerTile,
+            (mid.y ?? 0) - 0.08,
+            mid.z + dy * metersPerTile,
+          );
+          this.group.add(tileMesh);
 
-        loader.load(
-          url,
-          (tex) => {
-            tex.colorSpace = THREE.SRGBColorSpace;
-            tileMat.map = tex;
-            tileMat.color.setHex(0xffffff);
-            tileMat.needsUpdate = true;
-          },
-          undefined,
-          () => {
-            // Offline or blocked -> keep clean suburban ground color silently
-          },
-        );
+          loader.load(
+            url,
+            (tex) => {
+              tex.colorSpace = THREE.SRGBColorSpace;
+              tileMat.map = tex;
+              tileMat.color.setHex(0xffffff);
+              tileMat.needsUpdate = true;
+            },
+            undefined,
+            () => {
+              // Offline or blocked -> keep clean suburban ground color silently
+            },
+          );
+        }
       }
     }
   }
@@ -263,6 +313,7 @@ export class SceneryBuilder {
 
     const materialCache = new Map<string, THREE.MeshStandardMaterial>();
     const roofMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
+    const foundationMat = new THREE.MeshStandardMaterial({ color: 0x8b949e, roughness: 0.92 });
 
     const getFacadeMat = (b: BuildingFootprint) => {
       const bucket = Math.floor(b.colorSeed * 4);
@@ -279,12 +330,22 @@ export class SceneryBuilder {
 
     for (const b of route.buildings) {
       if (b.x < minX - 70 || b.x > maxX + 70 || b.z < minZ - 70 || b.z > maxZ + 70) continue;
+      const baseY = b.y ?? 0;
+
+      // Concrete hillside retaining foundation so buildings sit firmly on Yokohama slopes!
+      const foundation = new THREE.Mesh(
+        new THREE.BoxGeometry(b.width + 0.1, 4.0, b.depth + 0.1),
+        foundationMat,
+      );
+      foundation.position.set(b.x, baseY - 2.0, b.z);
+      foundation.rotation.y = b.rotation;
+      this.group.add(foundation);
 
       const body = new THREE.Mesh(
         new THREE.BoxGeometry(b.width, b.height, b.depth),
         getFacadeMat(b),
       );
-      body.position.set(b.x, b.height / 2, b.z);
+      body.position.set(b.x, baseY + b.height / 2, b.z);
       body.rotation.y = b.rotation;
       this.group.add(body);
 
@@ -293,7 +354,7 @@ export class SceneryBuilder {
           new THREE.ConeGeometry(Math.max(b.width, b.depth) * 0.72, 2.2, 4),
           roofMat,
         );
-        roof.position.set(b.x, b.height + 1.1, b.z);
+        roof.position.set(b.x, baseY + b.height + 1.1, b.z);
         roof.rotation.y = b.rotation + Math.PI / 4;
         this.group.add(roof);
       }
@@ -321,12 +382,12 @@ export class SceneryBuilder {
     this.group.add(this.rainPoints);
   }
 
-  public updateRain(dt: number, centerX: number, centerZ: number): void {
+  public updateRain(dt: number, centerX: number, centerZ: number, centerY = 0): void {
     if (!this.rainPoints || !this.rainPositions) return;
-    this.rainPoints.position.set(centerX, 0, centerZ);
+    this.rainPoints.position.set(centerX, centerY, centerZ);
     for (let i = 0; i < this.rainPositions.length; i += 3) {
       this.rainPositions[i + 1] -= 18 * dt;
-      if (this.rainPositions[i + 1] < 0) {
+      if (this.rainPositions[i + 1] < -2) {
         this.rainPositions[i + 1] = 18;
       }
     }

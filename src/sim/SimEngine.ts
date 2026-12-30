@@ -334,7 +334,7 @@ export class SimEngine {
       this.recorder.recordFrame(this.simTimeSec, this.physics.state, this.traffic.agents, input.brake > 0.15);
 
       // 5. Weather update
-      this.sceneryBuilder.updateRain(dt, this.physics.state.x, this.physics.state.z);
+      this.sceneryBuilder.updateRain(dt, this.physics.state.x, this.physics.state.z, this.physics.state.y ?? 0);
 
       // 6. Sync 3D agent meshes
       this.syncAgentMeshes();
@@ -424,8 +424,20 @@ export class SimEngine {
         this.agentVisuals.set(agent.id, vis);
         this.scene.add(vis.group);
       }
-      vis.group.position.set(agent.x, 0, agent.z);
-      vis.group.rotation.y = -agent.heading;
+      const smp = sampleRouteAtS(this.route.samples, agent.s);
+      const ay = smp.y ?? 0;
+      const slopeRad = Math.atan(smp.grade ?? 0);
+      const isVehicle =
+        agent.kind === 'parked_car' ||
+        agent.kind === 'parked_truck' ||
+        agent.kind === 'oncoming_car' ||
+        agent.kind === 'lead_car' ||
+        agent.kind === 'cyclist';
+
+      vis.group.position.set(agent.x, ay, agent.z);
+      vis.group.rotation.order = 'YXZ';
+      const pitchX = !isVehicle ? 0 : agent.kind === 'oncoming_car' ? -slopeRad : slopeRad;
+      vis.group.rotation.set(pitchX, -agent.heading, 0);
 
       if (vis.hazardMat) {
         vis.hazardMat.emissiveIntensity = agent.hazardLights && blinkOn ? 2.2 : 0.05;

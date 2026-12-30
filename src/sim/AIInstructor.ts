@@ -169,5 +169,16 @@ export class AIInstructor {
         return;
       }
     }
+
+    // 3. Steep hill proactive coaching (Yokohama uphill crest / downhill braking tips)
+    const grade = vehicle.roadGrade ?? 0;
+    const gradeBucket = Math.floor(vehicle.s / 240);
+    if (grade <= -0.05 && !this.announcedIds.has(`hill_down_${gradeBucket}`)) {
+      this.announcedIds.add(`hill_down_${gradeBucket}`);
+      this.speak('下り坂に入ります。アクセルを離してもスピードが出やすいので、ブレーキで速度を抑えましょう。', 'info');
+    } else if (grade >= 0.055 && !this.announcedIds.has(`hill_up_${gradeBucket}`)) {
+      this.announcedIds.add(`hill_up_${gradeBucket}`);
+      this.speak('上り坂です。速度が落ちやすいのでアクセルを少し踏み足し、坂の頂上付近の見通しに注意しましょう。', 'info');
+    }
   }
 }

@@ -99,8 +99,10 @@ export function sampleRouteAtS(samples: RouteSample[], s: number): RouteSample {
     lat: a.lat + (b.lat - a.lat) * t,
     lng: a.lng + (b.lng - a.lng) * t,
     x: a.x + (b.x - a.x) * t,
+    y: (a.y ?? 0) + ((b.y ?? 0) - (a.y ?? 0)) * t,
     z: a.z + (b.z - a.z) * t,
     heading: normalizeAngle(a.heading + dHeading * t),
+    grade: (a.grade ?? 0) + ((b.grade ?? 0) - (a.grade ?? 0)) * t,
     roadWidth: a.roadWidth + (b.roadWidth - a.roadWidth) * t,
     lanes: t < 0.5 ? a.lanes : b.lanes,
     speedLimit: t < 0.5 ? a.speedLimit : b.speedLimit,
@@ -112,20 +114,22 @@ export function sampleRouteAtS(samples: RouteSample[], s: number): RouteSample {
 }
 
 /**
- * Convert Frenet (s, d) into world XZ coordinates.
+ * Convert Frenet (s, d) into world XYZ coordinates.
  * d < 0 is left side (Japan driving lane), d > 0 is right side (oncoming lane).
  */
 export function frenetToWorld(
   samples: RouteSample[],
   s: number,
   d: number,
-): { x: number; z: number; heading: number; sample: RouteSample } {
+): { x: number; y: number; z: number; heading: number; grade: number; sample: RouteSample } {
   const sample = sampleRouteAtS(samples, s);
   const { rx, rz } = rightFromHeading(sample.heading);
   return {
     x: sample.x + rx * d,
+    y: sample.y ?? 0,
     z: sample.z + rz * d,
     heading: sample.heading,
+    grade: sample.grade ?? 0,
     sample,
   };
 }
@@ -276,8 +280,10 @@ export function resamplePolyline(
         lat: geo.lat,
         lng: geo.lng,
         x,
+        y: 0,
         z,
         heading: headingFromDelta(b.x - a.x, b.z - a.z),
+        grade: 0,
         roadWidth: a.roadWidth + (b.roadWidth - a.roadWidth) * t,
         lanes: a.lanes,
         speedLimit: a.speedLimit,
@@ -297,8 +303,10 @@ export function resamplePolyline(
     lat: last.lat,
     lng: last.lng,
     x: last.x,
+    y: 0,
     z: last.z,
     heading: prevLast ? prevLast.heading : 0,
+    grade: 0,
     roadWidth: last.roadWidth,
     lanes: last.lanes,
     speedLimit: last.speedLimit,

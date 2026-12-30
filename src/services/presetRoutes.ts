@@ -14,6 +14,7 @@ import {
   rightFromHeading,
   sampleRouteAtS,
 } from './geoProjection';
+import { applySyntheticYokohamaHills } from './elevationService';
 
 function seededRandom(seed: number): () => number {
   let s = seed % 2147483647;
@@ -179,6 +180,7 @@ export function generateJapaneseRoadsideBuildings(
       result.push({
         id: `proc_b_${Math.round(sample.s)}_${side}`,
         x: bx,
+        y: sample.y ?? 0,
         z: bz,
         width,
         depth,
@@ -289,6 +291,7 @@ function buildRouteFromBlueprints(
   }
 
   const samples = resamplePolyline(rawPoints, origin, 4);
+  applySyntheticYokohamaHills(samples);
   const totalLen = samples[samples.length - 1]?.s ?? 0;
 
   const features: RouteFeature[] = [];
@@ -314,8 +317,10 @@ function buildRouteFromBlueprints(
       lat: smp.lat,
       lng: smp.lng,
       x: smp.x,
+      y: smp.y,
       z: smp.z,
       heading: smp.heading,
+      grade: smp.grade,
       label: anchor.label,
       description: anchor.description,
     });
@@ -332,8 +337,10 @@ function buildRouteFromBlueprints(
       lat: smp.lat,
       lng: smp.lng,
       x: smp.x,
+      y: smp.y,
       z: smp.z,
       heading: smp.heading,
+      grade: smp.grade,
       label: ef.label,
       description: ef.description,
     });
