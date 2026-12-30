@@ -40,6 +40,10 @@ interface ActiveToast {
   incident: DrivingIncident;
 }
 
+const MIRROR_SCALE_KEY = 'real_drive_sim_mirror_scale';
+const MIRROR_SCALE_MIN = 0.8;
+const MIRROR_SCALE_MAX = 2.0;
+
 export const DrivingView: React.FC<DrivingViewProps> = ({
   route,
   config,
@@ -61,6 +65,26 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const [naviMode, setNaviMode] = useState<NaviDisplayMode>(config.naviDisplayMode ?? 'smartphone');
   const [naviHeadingUp, setNaviHeadingUp] = useState<boolean>(config.naviHeadingUp ?? true);
   const [naviVoiceOn, setNaviVoiceOn] = useState<boolean>(config.naviVoiceEnabled ?? true);
+
+  const [mirrorScale, setMirrorScale] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(MIRROR_SCALE_KEY));
+      return Number.isFinite(v) && v >= MIRROR_SCALE_MIN && v <= MIRROR_SCALE_MAX ? v : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const changeMirrorScale = useCallback((delta: number) => {
+    setMirrorScale((prev) => {
+      const next = Math.round(Math.max(MIRROR_SCALE_MIN, Math.min(MIRROR_SCALE_MAX, prev + delta)) * 10) / 10;
+      try {
+        localStorage.setItem(MIRROR_SCALE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const getMirrorRects = useCallback(
     () => ({
@@ -119,20 +143,25 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     config.requirePreDriveRoutine && hud !== null && !hud.preDriveReady && speedKmh < 3;
 
   return (
-    <div className="driving-screen">
+    <div className="driving-screen" style={{ '--mirror-scale': mirrorScale } as React.CSSProperties}>
       {/* Three.js Main Viewport + Scissor-rendered Live Mirrors */}
       <div ref={hostRef} className="sim-canvas-host" />
 
-      {/* 3 Live Rear-View Mirror Frames (transparent interior lets GPU mirror blit show cleanly) */}
+      {/* Live Rear-View Mirror Frames (transparent interior lets GPU mirror blit show cleanly).
+          In the cockpit view the side mirrors are shown on the physical 3D door mirrors instead. */}
       {hud?.viewMode !== 'chase' && (
         <div className="mirrors-strip">
-          <div
-            ref={leftMirrorRef}
-            className="mirror-frame side-mirror"
-            style={{ background: 'transparent' }}
-          >
-            <span className="mirror-label">左サイドミラー（巻き込み確認）</span>
-          </div>
+          {hud?.viewMode === 'cockpit' ? (
+            <div className="mirror-placeholder" />
+          ) : (
+            <div
+              ref={leftMirrorRef}
+              className="mirror-frame side-mirror"
+              style={{ background: 'transparent' }}
+            >
+              <span className="mirror-label">左サイドミラー（巻き込み確認）</span>
+            </div>
+          )}
           <div
             ref={centerMirrorRef}
             className="mirror-frame center-mirror"
@@ -140,13 +169,80 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           >
             <span className="mirror-label">ルームミラー</span>
           </div>
-          <div
-            ref={rightMirrorRef}
-            className="mirror-frame side-mirror"
-            style={{ background: 'transparent', justifySelf: 'end' }}
-          >
-            <span className="mirror-label">右サイドミラー（路駐回避確認）</span>
+          {hud?.viewMode === 'cockpit' ? (
+            <div className="mirror-placeholder" />
+          ) : (
+            <div
+              ref={rightMirrorRef}
+              className="mirror-frame side-mirror"
+              style={{ background: 'transparent', justifySelf: 'end' }}
+            >
+              <span className="mirror-label">右サイドミラー（路駐回避確認）</span>
+            </div>
+          )}
+          <div className="mirror-size-controls" aria-label="ミラーサイズ">
+            <button
+              id="mirror-size-up-btn"
+              type="button"
+              className="mirror-size-btn"
+              onClick={() => changeMirrorScale(0.2)}
+              disabled={mirrorScale >= MIRROR_SCALE_MAX}
+              title="ミラー映像を拡大"
+            >
+              ＋
+            </button>
+            <span className="mirror-size-value">{Math.round(mirrorScale * 100)}%</span>
+            <button
+              id="mirror-size-down-btn"
+              type="button"
+              className="mirror-size-btn"
+              onClick={() => changeMirrorScale(-0.2)}
+              disabled={mirrorScale <= MIRROR_SCALE_MIN}
+              title="ミラー映像を縮小"
+            >
+              －
+            </button>
           </div>
+        </div>
+      )}
+
+      {/* Cockpit viewpoint controls: zoom (Shift+"-" / Shift+"+") & left door mirror glance (M) */}
+      {hud?.viewMode === 'cockpit' && (
+        <div className="cockpit-view-controls">
+          <button
+            id="cockpit-zoom-in-btn"
+            type="button"
+            className="switch-btn"
+            onClick={() => engineRef.current?.handleAction('zoomIn')}
+            disabled={(hud?.cockpitZoom ?? 0) <= 0}
+            title='視点を近づける（Shift + "-"）'
+          >
+            視点 近く
+          </button>
+          <span className="cockpit-zoom-meter" title="視点の引き具合">
+            {Array.from({ length: 5 }, (_, i) => (
+              <i key={i} className={(hud?.cockpitZoom ?? 0) >= (i + 1) * 0.2 - 0.01 ? 'on' : ''} />
+            ))}
+          </span>
+          <button
+            id="cockpit-zoom-out-btn"
+            type="button"
+            className="switch-btn"
+            onClick={() => engineRef.current?.handleAction('zoomOut')}
+            disabled={(hud?.cockpitZoom ?? 0) >= 1}
+            title='視点を引く（Shift + "+"）最大で左サイドミラーも視界に入ります'
+          >
+            視点 引く
+          </button>
+          <button
+            id="glance-left-mirror-btn"
+            type="button"
+            className={`switch-btn ${hud?.mirrorGlanceLeft ? 'active' : ''}`}
+            onClick={() => engineRef.current?.toggleMirrorGlanceLeft()}
+            title="左サイドミラーを見る／戻す (M)"
+          >
+            {hud?.mirrorGlanceLeft ? '前を見る(M)' : '左ミラーを見る(M)'}
+          </button>
         </div>
       )}
 

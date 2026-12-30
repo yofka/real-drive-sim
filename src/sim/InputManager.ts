@@ -119,7 +119,10 @@ export type InputAction =
   | 'headlights'
   | 'wipers'
   | 'seatbelt'
-  | 'engine';
+  | 'engine'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'mirrorGlanceLeft';
 
 export function normalizePedalAxis(raw: number, rest: number, full: number): number {
   const span = full - rest;
@@ -156,6 +159,22 @@ export class InputManager {
       this.keys.add(code);
 
       if (wasDown) return;
+      // Cockpit viewpoint zoom: Shift+"-" = zoom in (closer), Shift+"+" = zoom out (pull back)
+      // JIS: "+" is Shift+";" (Semicolon) / US: "+" is Shift+"=" (Equal); numpad +/- also work
+      if (code === 'NumpadAdd' || e.key === '+' || (e.shiftKey && (code === 'Semicolon' || code === 'Equal'))) {
+        e.preventDefault();
+        this.onAction('zoomOut');
+        return;
+      }
+      if (code === 'NumpadSubtract' || (e.shiftKey && code === 'Minus')) {
+        e.preventDefault();
+        this.onAction('zoomIn');
+        return;
+      }
+      if (code === 'KeyM') {
+        this.onAction('mirrorGlanceLeft');
+        return;
+      }
       // Blinkers (Q/E or ,/. + H hazard + O cancel)
       if (code === 'KeyQ' || code === 'Comma') this.onAction('leftBlinker');
       else if (code === 'KeyE' || code === 'Period') this.onAction('rightBlinker');

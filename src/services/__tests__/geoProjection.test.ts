@@ -3,6 +3,8 @@ import {
   frenetToWorld,
   geoToLocalXZ,
   localXZToGeo,
+  normalizeAngle,
+  resamplePolyline,
   worldToFrenet,
 } from '../geoProjection';
 import {
@@ -54,5 +56,44 @@ describe('geoProjection', () => {
         ).toBe(true);
       }
     }
+  });
+
+  it('rounds a sharp 90-degree intersection corner into a smooth circular arc', () => {
+    const origin = { lat: 35.45, lng: 139.63 };
+    const attrs = {
+      roadWidth: 6,
+      lanes: 2,
+      speedLimit: 30,
+      category: 'residential' as const,
+      yellowCenterLine: false,
+      hasSidewalk: true,
+    };
+    // 100m north, then 90-degree right turn, then 100m east
+    const corner = localXZToGeo(0, -100, origin);
+    const end = localXZToGeo(100, -100, origin);
+    const samples = resamplePolyline(
+      [
+        { ...origin, ...attrs },
+        { ...corner, ...attrs },
+        { ...end, ...attrs },
+      ],
+      origin,
+      4,
+    );
+    let maxStepTurn = 0;
+    for (let i = 1; i < samples.length; i++) {
+      maxStepTurn = Math.max(
+        maxStepTurn,
+        Math.abs(normalizeAngle(samples[i].heading - samples[i - 1].heading)),
+      );
+      expect(samples[i].s - samples[i - 1].s).toBeLessThanOrEqual(4.6);
+    }
+    // No visible polygon kinks: every step turns less than ~6 degrees
+    expect(maxStepTurn).toBeLessThan(0.1);
+    // The arc cuts the corner with a realistic turning radius (corner apex offset > 2m)
+    const apexDist = Math.min(...samples.map((p) => Math.hypot(p.x - 0, p.z + 100)));
+    expect(apexDist).toBeGreaterThan(2);
+    expect(apexDist).toBeLessThan(6);
+    expect(Math.abs(normalizeAngle(samples[samples.length - 1].heading - Math.PI / 2))).toBeLessThan(0.02);
   });
 });

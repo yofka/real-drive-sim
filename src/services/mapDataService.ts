@@ -17,7 +17,7 @@ import { generateJapaneseRoadsideBuildings } from './presetRoutes';
 import { enrichRouteWithRealElevation } from './elevationService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v2';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v3';
 
 export interface GeocodeResult {
   label: string;

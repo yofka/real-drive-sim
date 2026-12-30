@@ -28,6 +28,17 @@ import {
 import { TrafficSimulation, getSignalColorAtTime } from './TrafficAI';
 import { VehiclePhysics } from './VehiclePhysics';
 
+const COCKPIT_ZOOM_KEY = 'real_drive_sim_cockpit_zoom';
+
+function loadCockpitZoom(): number {
+  try {
+    const v = Number(localStorage.getItem(COCKPIT_ZOOM_KEY));
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export interface HudSnapshot {
   vehicle: VehicleState;
   input: ControlInputState;
@@ -38,6 +49,8 @@ export interface HudSnapshot {
   elapsedSec: number;
   viewMode: CameraViewMode;
   transparentGuide: boolean;
+  cockpitZoom: number;
+  mirrorGlanceLeft: boolean;
   spatialClearance: SpatialClearanceTelemetry;
   nextFeature: { feature: RouteFeature; distanceMeters: number } | null;
   navGuidance: CarNavGuidance;
@@ -80,6 +93,8 @@ export class SimEngine {
   private agentVisuals = new Map<string, AgentVisual>();
   private viewMode: CameraViewMode = 'cockpit';
   private transparentGuide = false;
+  private cockpitZoom = loadCockpitZoom();
+  private mirrorGlanceLeft = false;
   private paused = false;
   private finished = false;
   private rafId = 0;
@@ -243,6 +258,21 @@ export class SimEngine {
     this.cockpit.setTransparentGuide(this.transparentGuide);
   }
 
+  /** Cockpit viewpoint zoom: 0 = driver's eye, 1 = pulled back (left door mirror in view) */
+  public setCockpitZoom(value: number): void {
+    this.cockpitZoom = Math.max(0, Math.min(1, Math.round(value * 10) / 10));
+    try {
+      localStorage.setItem(COCKPIT_ZOOM_KEY, String(this.cockpitZoom));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  public toggleMirrorGlanceLeft(): void {
+    this.mirrorGlanceLeft = !this.mirrorGlanceLeft;
+    if (this.mirrorGlanceLeft && this.viewMode !== 'cockpit') this.viewMode = 'cockpit';
+  }
+
   public handleAction(action: InputAction): void {
     const order: GearPosition[] = ['P', 'R', 'N', 'D'];
     if (action === 'leftBlinker') this.physics.toggleBlinker('left');
@@ -250,6 +280,9 @@ export class SimEngine {
     else if (action === 'cancelBlinker') this.physics.state.blinker = 'none';
     else if (action === 'hazard') this.physics.toggleBlinker('hazard');
     else if (action === 'shiftToggle') this.physics.cycleGear();
+    else if (action === 'zoomIn') this.setCockpitZoom(this.cockpitZoom - 0.2);
+    else if (action === 'zoomOut') this.setCockpitZoom(this.cockpitZoom + 0.2);
+    else if (action === 'mirrorGlanceLeft') this.toggleMirrorGlanceLeft();
     else if (action === 'shiftP') this.physics.setGear('P', 1);
     else if (action === 'shiftR') this.physics.setGear('R', 1);
     else if (action === 'shiftN') this.physics.setGear('N', 1);
@@ -326,7 +359,9 @@ export class SimEngine {
       this.roadBuilder.updateSignalLights((idx) => getSignalColorAtTime(idx, this.simTimeSec));
 
       // 3. Rule Engine, Instructor & Car Navi Voice
-      this.rules.step(dt, this.simTimeSec, this.physics.state, input, this.traffic.agents, hitBoundary);
+      // Glancing at the left door mirror counts as a left-side safety check (巻き込み確認)
+      const ruleInput = this.mirrorGlanceLeft ? { ...input, lookOffset: -1 } : input;
+      this.rules.step(dt, this.simTimeSec, this.physics.state, ruleInput, this.traffic.agents, hitBoundary);
       this.instructor.updateProactiveCoaching(this.route, this.physics.state, this.traffic.agents);
       this.latestNavGuidance = this.carNav.step(this.physics.state.s);
 
@@ -354,14 +389,19 @@ export class SimEngine {
       this.camera,
       input.lookOffset,
       this.config.autoCameraLookOnSteer,
+      { zoom: this.cockpitZoom, glanceLeft: this.mirrorGlanceLeft },
     );
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
+    const mirrorRects = this.callbacks.getMirrorRects();
+    if (this.viewMode !== 'chase') {
+      this.cockpit.updateMirrorTextures(this.renderer, this.scene, mirrorRects, this.viewMode);
+    }
     this.renderer.setRenderTarget(null);
     this.renderer.clear();
     this.renderer.render(this.scene, this.camera);
     if (this.viewMode !== 'chase') {
-      this.cockpit.renderMirrors(this.renderer, this.scene, this.callbacks.getMirrorRects());
+      this.cockpit.blitMirrorSlots(this.renderer, mirrorRects);
     }
 
     // Emit HUD state at ~15Hz for smooth React UI without overhead
@@ -394,6 +434,8 @@ export class SimEngine {
         elapsedSec: this.simTimeSec,
         viewMode: this.viewMode,
         transparentGuide: this.transparentGuide,
+        cockpitZoom: this.cockpitZoom,
+        mirrorGlanceLeft: this.mirrorGlanceLeft,
         spatialClearance,
         nextFeature: nextF
           ? { feature: nextF, distanceMeters: Math.round(nextF.s - this.physics.state.s) }

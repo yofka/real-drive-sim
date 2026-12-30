@@ -616,7 +616,7 @@ input[type='range'] {
   left: 16px;
   right: 16px;
   display: grid;
-  grid-template-columns: 200px 1fr 200px;
+  grid-template-columns: calc(200px * var(--mirror-scale, 1)) 1fr calc(200px * var(--mirror-scale, 1)) auto;
   align-items: start;
   gap: 12px;
   pointer-events: none;
@@ -633,14 +633,97 @@ input[type='range'] {
 }
 
 .mirror-frame.center-mirror {
-  width: 280px;
-  height: 82px;
+  width: calc(280px * var(--mirror-scale, 1));
+  max-width: 100%;
+  height: calc(82px * var(--mirror-scale, 1));
   justify-self: center;
 }
 
 .mirror-frame.side-mirror {
-  width: 200px;
-  height: 112px;
+  width: calc(200px * var(--mirror-scale, 1));
+  height: calc(112px * var(--mirror-scale, 1));
+}
+
+.mirror-placeholder {
+  min-height: 1px;
+}
+
+.mirror-size-controls {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 4px;
+  background: rgba(15, 22, 32, 0.82);
+  border: 1px solid #2b384a;
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+}
+
+.mirror-size-btn {
+  width: 30px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid #3b4b61;
+  background: #1c2735;
+  color: #e2e8f0;
+  font-size: 1rem;
+  font-weight: 800;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.mirror-size-btn:hover:not(:disabled) {
+  background: #26364a;
+  border-color: #38bdf8;
+}
+
+.mirror-size-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.mirror-size-value {
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: rgba(226, 232, 240, 0.8);
+}
+
+.cockpit-view-controls {
+  position: absolute;
+  right: 16px;
+  bottom: 118px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: rgba(15, 22, 32, 0.82);
+  border: 1px solid #2b384a;
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  z-index: 16;
+}
+
+.cockpit-view-controls .switch-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cockpit-zoom-meter {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.cockpit-zoom-meter i {
+  width: 6px;
+  height: 14px;
+  border-radius: 2px;
+  background: #334155;
+}
+
+.cockpit-zoom-meter i.on {
+  background: #38bdf8;
 }
 
 .mirror-label {
@@ -665,7 +748,7 @@ input[type='range'] {
 /* HUD Top-Left Navigation & Score */
 .hud-nav-card {
   position: absolute;
-  top: 136px;
+  top: calc(136px + (var(--mirror-scale, 1) - 1) * 112px);
   left: 16px;
   width: 248px;
   background: var(--bg-cockpit-panel);
@@ -725,7 +808,7 @@ input[type='range'] {
 
 .hud-top-right-controls {
   position: absolute;
-  top: 136px;
+  top: calc(136px + (var(--mirror-scale, 1) - 1) * 112px);
   right: 16px;
   z-index: 18;
   display: flex;
@@ -755,7 +838,7 @@ input[type='range'] {
 /* AI Instructor Banner & Violation Toasts */
 .instructor-banner {
   position: absolute;
-  top: 104px;
+  top: calc(104px + (var(--mirror-scale, 1) - 1) * 112px);
   left: 50%;
   transform: translateX(-50%);
   max-width: 560px;
@@ -792,7 +875,7 @@ input[type='range'] {
 
 .toast-stack {
   position: absolute;
-  top: 190px;
+  top: calc(190px + (var(--mirror-scale, 1) - 1) * 112px);
   right: 16px;
   width: 310px;
   display: flex;
@@ -1291,14 +1374,14 @@ input[type='range'] {
 /* Dashboard Car Navi / Smartphone Navi Widget */
 .carnavi-collapsed {
   position: absolute;
-  top: 136px;
+  top: calc(136px + (var(--mirror-scale, 1) - 1) * 112px);
   left: 16px;
   z-index: 20;
 }
 
 .carnavi-unit {
   position: absolute;
-  top: 132px;
+  top: calc(132px + (var(--mirror-scale, 1) - 1) * 112px);
   left: 16px;
   z-index: 20;
   background: #0f1722;

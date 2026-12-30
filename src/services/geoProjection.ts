@@ -209,7 +209,13 @@ export function worldToFrenet(
 }
 
 /**
- * Resample raw waypoints evenly every `stepMeters` and compute headings + curvature.
+ * Resample raw waypoints into a smooth centerline and compute headings + curvature.
+ *
+ * 1) Every polyline vertex is replaced by a true circular fillet arc (radius chosen from the
+ *    road width & turn angle, capped so it never overruns the adjacent segments).
+ * 2) The filleted path is densified to ~0.5m and then adaptively resampled: up to `stepMeters`
+ *    on straights, but a new sample is emitted whenever the heading turns by more than ~3°,
+ *    so curves are always drawn as smooth arcs instead of visible polygon kinks.
  */
 export function resamplePolyline(
   rawPoints: Array<{
@@ -224,96 +230,144 @@ export function resamplePolyline(
   }>,
   origin: GeoPoint,
   stepMeters = 4,
-  cornerRoundMeters = 1.8,
+  minTurnRadius = 7,
 ): RouteSample[] {
   if (rawPoints.length < 2) return [];
 
-  const projected = rawPoints.map((p) => {
-    const { x, z } = geoToLocalXZ(p, origin);
-    return { ...p, x, z };
-  });
+  type Attr = Omit<(typeof rawPoints)[number], 'lat' | 'lng'>;
+  type P = Attr & { x: number; z: number };
 
-  // Apply gentle corner rounding so 3D road ribbons stay strictly inside real road boundaries
-  const smoothed: typeof projected = [projected[0]];
+  // Project & drop near-duplicate vertices
+  const projected: P[] = [];
+  for (const p of rawPoints) {
+    const { x, z } = geoToLocalXZ(p, origin);
+    const last = projected[projected.length - 1];
+    if (last && Math.hypot(x - last.x, z - last.z) < 0.25) continue;
+    projected.push({
+      roadWidth: p.roadWidth,
+      lanes: p.lanes,
+      speedLimit: p.speedLimit,
+      category: p.category,
+      yellowCenterLine: p.yellowCenterLine,
+      hasSidewalk: p.hasSidewalk,
+      x,
+      z,
+    });
+  }
+  if (projected.length < 2) {
+    const a = rawPoints[0];
+    const { x, z } = geoToLocalXZ(a, origin);
+    projected.length = 0;
+    projected.push({ ...a, x, z }, { ...a, x: x + 0.5, z });
+  }
+
+  // 1. Circular fillets at every interior vertex
+  const filleted: P[] = [projected[0]];
   for (let i = 1; i < projected.length - 1; i++) {
     const prev = projected[i - 1];
     const curr = projected[i];
     const next = projected[i + 1];
     const d1 = Math.hypot(curr.x - prev.x, curr.z - prev.z);
     const d2 = Math.hypot(next.x - curr.x, next.z - curr.z);
-    if (cornerRoundMeters > 0 && d1 > 5 && d2 > 5) {
-      const cut1 = Math.min(0.16, cornerRoundMeters / d1);
-      const cut2 = Math.min(0.16, cornerRoundMeters / d2);
-      const p1x = curr.x - (curr.x - prev.x) * cut1;
-      const p1z = curr.z - (curr.z - prev.z) * cut1;
-      const p2x = curr.x + (next.x - curr.x) * cut2;
-      const p2z = curr.z + (next.z - curr.z) * cut2;
-      const g1 = localXZToGeo(p1x, p1z, origin);
-      const g2 = localXZToGeo(p2x, p2z, origin);
-      smoothed.push({ ...curr, x: p1x, z: p1z, lat: g1.lat, lng: g1.lng });
-      smoothed.push({ ...curr, x: p2x, z: p2z, lat: g2.lat, lng: g2.lng });
-    } else {
-      smoothed.push(curr);
+    const u1x = (curr.x - prev.x) / d1;
+    const u1z = (curr.z - prev.z) / d1;
+    const u2x = (next.x - curr.x) / d2;
+    const u2z = (next.z - curr.z) / d2;
+    const cross = u1x * u2z - u1z * u2x;
+    const dot = Math.max(-1, Math.min(1, u1x * u2x + u1z * u2z));
+    const theta = Math.acos(dot); // turn angle
+    if (theta < 0.004) {
+      filleted.push(curr);
+      continue;
+    }
+    // Desired radius: intersections get a realistic turning radius, gentle bends a large sweep
+    const desiredR = Math.max(minTurnRadius, curr.roadWidth / 2 + 4.5) / Math.max(0.35, Math.min(1, theta / 1.2));
+    const tanHalf = Math.tan(Math.min(theta, 3.0) / 2);
+    const maxTangent = 0.49 * Math.min(d1, d2);
+    const tangent = Math.min(desiredR * tanHalf, maxTangent);
+    const R = tangent / Math.max(1e-6, tanHalf);
+    const sx = curr.x - u1x * tangent;
+    const sz = curr.z - u1z * tangent;
+    // Arc center lies perpendicular to the incoming direction, on the turning side
+    const sign = cross >= 0 ? 1 : -1;
+    const nx = -u1z * sign;
+    const nz = u1x * sign;
+    const cx = sx + nx * R;
+    const cz = sz + nz * R;
+    const startAng = Math.atan2(sz - cz, sx - cx);
+    const arcLen = R * theta;
+    const segs = Math.max(2, Math.ceil(arcLen / 0.5), Math.ceil(theta / 0.025));
+    for (let k = 0; k <= segs; k++) {
+      const a = startAng + sign * theta * (k / segs);
+      filleted.push({ ...curr, x: cx + Math.cos(a) * R, z: cz + Math.sin(a) * R });
     }
   }
-  smoothed.push(projected[projected.length - 1]);
+  filleted.push(projected[projected.length - 1]);
 
-  const samples: RouteSample[] = [];
-  let accumS = 0;
-
-  for (let i = 0; i < smoothed.length - 1; i++) {
-    const a = smoothed[i];
-    const b = smoothed[i + 1];
+  // 2. Densify to ~0.5m points with per-point heading
+  const dense: Array<P & { s: number; heading: number }> = [];
+  let accum = 0;
+  for (let i = 0; i < filleted.length - 1; i++) {
+    const a = filleted[i];
+    const b = filleted[i + 1];
     const segLen = Math.hypot(b.x - a.x, b.z - a.z);
-    if (segLen < 0.2) continue;
-
-    const steps = Math.max(1, Math.round(segLen / stepMeters));
-    for (let k = 0; k < steps; k++) {
-      if (i > 0 && k === 0) continue;
-      const t = k / steps;
-      const x = a.x + (b.x - a.x) * t;
-      const z = a.z + (b.z - a.z) * t;
-      const geo = localXZToGeo(x, z, origin);
-      const s = accumS + segLen * t;
-      samples.push({
-        s,
-        lat: geo.lat,
-        lng: geo.lng,
-        x,
-        y: 0,
-        z,
-        heading: headingFromDelta(b.x - a.x, b.z - a.z),
-        grade: 0,
+    if (segLen < 1e-4) continue;
+    const heading = headingFromDelta(b.x - a.x, b.z - a.z);
+    const n = Math.max(1, Math.ceil(segLen / 0.5));
+    for (let k = 0; k < n; k++) {
+      const t = k / n;
+      dense.push({
+        ...a,
         roadWidth: a.roadWidth + (b.roadWidth - a.roadWidth) * t,
-        lanes: a.lanes,
-        speedLimit: a.speedLimit,
-        category: a.category,
-        yellowCenterLine: a.yellowCenterLine,
-        hasSidewalk: a.hasSidewalk,
-        curvature: 0,
+        x: a.x + (b.x - a.x) * t,
+        z: a.z + (b.z - a.z) * t,
+        s: accum + segLen * t,
+        heading,
       });
     }
-    accumS += segLen;
+    accum += segLen;
   }
+  const lastP = filleted[filleted.length - 1];
+  dense.push({
+    ...lastP,
+    s: accum,
+    heading: dense.length ? dense[dense.length - 1].heading : 0,
+  });
 
-  const last = smoothed[smoothed.length - 1];
-  const prevLast = samples[samples.length - 1];
-  samples.push({
-    s: accumS,
-    lat: last.lat,
-    lng: last.lng,
-    x: last.x,
-    y: 0,
-    z: last.z,
-    heading: prevLast ? prevLast.heading : 0,
-    grade: 0,
-    roadWidth: last.roadWidth,
-    lanes: last.lanes,
-    speedLimit: last.speedLimit,
-    category: last.category,
-    yellowCenterLine: last.yellowCenterLine,
-    hasSidewalk: last.hasSidewalk,
-    curvature: 0,
+  // 3. Curvature-adaptive selection (<= stepMeters on straights, <= ~3° heading change on curves)
+  const MAX_DH = 0.05;
+  const picked: typeof dense = [dense[0]];
+  for (let i = 1; i < dense.length - 1; i++) {
+    const last = picked[picked.length - 1];
+    const ds = dense[i].s - last.s;
+    const dh = Math.abs(normalizeAngle(dense[i].heading - last.heading));
+    if (ds >= stepMeters - 1e-6 || (dh >= MAX_DH && ds >= 0.3)) {
+      picked.push(dense[i]);
+    }
+  }
+  const tail = dense[dense.length - 1];
+  if (tail.s - picked[picked.length - 1].s < 0.3 && picked.length > 1) picked.pop();
+  picked.push(tail);
+
+  const samples: RouteSample[] = picked.map((p) => {
+    const geo = localXZToGeo(p.x, p.z, origin);
+    return {
+      s: p.s,
+      lat: geo.lat,
+      lng: geo.lng,
+      x: p.x,
+      y: 0,
+      z: p.z,
+      heading: p.heading,
+      grade: 0,
+      roadWidth: p.roadWidth,
+      lanes: p.lanes,
+      speedLimit: p.speedLimit,
+      category: p.category,
+      yellowCenterLine: p.yellowCenterLine,
+      hasSidewalk: p.hasSidewalk,
+      curvature: 0,
+    };
   });
 
   // Recompute smooth headings & curvature

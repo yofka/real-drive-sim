@@ -33,18 +33,45 @@ export class CockpitAndMirrors {
   private rightPathLine!: THREE.Line;
   private transparentGuide = false;
 
-  // Live mirror cameras + render targets + screen-space horizontal-flip quad
+  // Live mirror cameras + per-mirror render targets + screen-space horizontal-flip quad
   private leftMirrorCam: THREE.PerspectiveCamera;
   private centerMirrorCam: THREE.PerspectiveCamera;
   private rightMirrorCam: THREE.PerspectiveCamera;
-  private mirrorTarget: THREE.WebGLRenderTarget;
+  private leftTarget: THREE.WebGLRenderTarget;
+  private centerTarget: THREE.WebGLRenderTarget;
+  private rightTarget: THREE.WebGLRenderTarget;
   private quadScene: THREE.Scene;
   private quadCam: THREE.OrthographicCamera;
   private quadMat: THREE.MeshBasicMaterial;
+  private mirrorFaceMats: THREE.MeshBasicMaterial[] = [];
   private wiperPhase = 0;
+
+  // Physical 3D door mirror placement (vehicle local coords) & face size
+  private static readonly MIRROR_FACE_W = 0.23;
+  private static readonly MIRROR_FACE_H = 0.145;
+  private doorMirrorLocal: { left: THREE.Vector3; right: THREE.Vector3 };
+
+  // Smoothed cockpit viewpoint zoom (0 = driver eye, 1 = pulled back) & left-mirror glance blend
+  private zoomVis = 0;
+  private glanceVis = 0;
 
   constructor(spec: VehicleSpec) {
     this.spec = spec;
+    const hw = spec.width / 2;
+    this.doorMirrorLocal = {
+      left: new THREE.Vector3(-hw - 0.13, spec.eyeHeight - 0.2, -0.62),
+      right: new THREE.Vector3(hw + 0.13, spec.eyeHeight - 0.2, -0.62),
+    };
+
+    const makeTarget = (w: number, h: number) =>
+      new THREE.WebGLRenderTarget(w, h, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+    this.leftTarget = makeTarget(640, 400);
+    this.centerTarget = makeTarget(768, 224);
+    this.rightTarget = makeTarget(640, 400);
+
     this.buildCockpit(spec);
     this.buildExterior(spec);
     this.buildSpatialGuide(spec);
@@ -57,26 +84,22 @@ export class CockpitAndMirrors {
     this.vehicleGroup.add(this.headlightLeft, this.headlightLeft.target);
     this.vehicleGroup.add(this.headlightRight, this.headlightRight.target);
 
-    // Rear-facing cameras for live mirrors (mounted on vehicleGroup so they follow car heading)
-    this.leftMirrorCam = new THREE.PerspectiveCamera(46, 200 / 112, 0.3, 130);
-    this.leftMirrorCam.position.set(-spec.width / 2 - 0.08, spec.eyeHeight - 0.14, -0.35);
-    this.leftMirrorCam.rotation.y = Math.PI + 0.14; // slightly angled outward left
+    // Rear-facing cameras for live mirrors (mounted at the physical door mirrors, follow car heading & pitch)
+    this.leftMirrorCam = new THREE.PerspectiveCamera(40, 1.6, 0.3, 140);
+    this.leftMirrorCam.position.copy(this.doorMirrorLocal.left);
+    this.leftMirrorCam.rotation.y = Math.PI + 0.16; // slightly angled outward left
 
-    this.centerMirrorCam = new THREE.PerspectiveCamera(42, 280 / 82, 0.3, 160);
+    this.centerMirrorCam = new THREE.PerspectiveCamera(40, 280 / 82, 0.3, 160);
     this.centerMirrorCam.position.set(0, spec.eyeHeight + 0.08, 0.4);
     this.centerMirrorCam.rotation.y = Math.PI;
 
-    this.rightMirrorCam = new THREE.PerspectiveCamera(46, 200 / 112, 0.3, 130);
-    this.rightMirrorCam.position.set(spec.width / 2 + 0.08, spec.eyeHeight - 0.14, -0.35);
-    this.rightMirrorCam.rotation.y = Math.PI - 0.14; // slightly angled outward right
+    this.rightMirrorCam = new THREE.PerspectiveCamera(40, 1.6, 0.3, 140);
+    this.rightMirrorCam.position.copy(this.doorMirrorLocal.right);
+    this.rightMirrorCam.rotation.y = Math.PI - 0.16; // slightly angled outward right
 
     this.vehicleGroup.add(this.leftMirrorCam, this.centerMirrorCam, this.rightMirrorCam);
 
-    // Shared render target + flipped quad to blit real horizontally-mirrored image without culling bugs
-    this.mirrorTarget = new THREE.WebGLRenderTarget(320, 180, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-    });
+    // Flipped quad used to blit horizontally-mirrored images into HUD mirror slots
     this.quadScene = new THREE.Scene();
     this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     const quadGeo = new THREE.PlaneGeometry(2, 2);
@@ -85,8 +108,41 @@ export class CockpitAndMirrors {
     for (let i = 0; i < uvAttr.count; i++) {
       uvAttr.setX(i, 1 - uvAttr.getX(i));
     }
-    this.quadMat = new THREE.MeshBasicMaterial({ map: this.mirrorTarget.texture });
+    this.quadMat = new THREE.MeshBasicMaterial({ map: this.centerTarget.texture });
     this.quadScene.add(new THREE.Mesh(quadGeo, this.quadMat));
+  }
+
+  /** Physical 3D door mirror (housing + stalk + live mirrored glass) mounted in the cockpit view */
+  private buildDoorMirror(side: -1 | 1, target: THREE.WebGLRenderTarget): THREE.Group {
+    const g = new THREE.Group();
+    const pos = side < 0 ? this.doorMirrorLocal.left : this.doorMirrorLocal.right;
+    g.position.copy(pos);
+    // Turn the glass toward the driver's eye (RHD driver sits at +X)
+    const driverX = Math.min(0.4, this.spec.width * 0.23);
+    const dx = driverX - pos.x;
+    const dz = 0.08 - pos.z;
+    g.rotation.y = Math.atan2(dx, dz) * 0.55;
+
+    const W = CockpitAndMirrors.MIRROR_FACE_W;
+    const H = CockpitAndMirrors.MIRROR_FACE_H;
+    const housingMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.55, metalness: 0.3 });
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(W + 0.035, H + 0.035, 0.11), housingMat);
+    housing.position.z = -0.06;
+    g.add(housing);
+
+    const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.05, 0.08), housingMat);
+    stalk.position.set(-side * (W / 2 + 0.03), -H / 2 + 0.02, -0.05);
+    g.add(stalk);
+
+    const faceGeo = new THREE.PlaneGeometry(W, H);
+    const uv = faceGeo.attributes.uv;
+    for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
+    const faceMat = new THREE.MeshBasicMaterial({ map: target.texture, toneMapped: false });
+    this.mirrorFaceMats.push(faceMat);
+    const face = new THREE.Mesh(faceGeo, faceMat);
+    face.position.z = 0.002;
+    g.add(face);
+    return g;
   }
 
   public setTransparentGuide(enabled: boolean): void {
@@ -197,6 +253,10 @@ export class CockpitAndMirrors {
     this.wiperRight.add(b2);
     this.wiperRight.position.set(0.06, spec.eyeHeight - 0.22, -0.78);
     this.cockpitGroup.add(this.wiperLeft, this.wiperRight);
+
+    // Physical left/right door mirrors showing the live mirrored rear view
+    this.cockpitGroup.add(this.buildDoorMirror(-1, this.leftTarget));
+    this.cockpitGroup.add(this.buildDoorMirror(1, this.rightTarget));
   }
 
   private buildExterior(spec: VehicleSpec): void {
@@ -325,7 +385,7 @@ export class CockpitAndMirrors {
     for (const side of [-1, 1] as const) {
       // Side mirror housing highlight
       const mirrorBox = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.14), mirrorAmberMat);
-      mirrorBox.position.set(side * (hw + 0.09), spec.eyeHeight - 0.18, -0.45);
+      mirrorBox.position.set(side * (hw + 0.13), spec.eyeHeight - 0.2, -0.76);
       this.spatialGuideGroup.add(mirrorBox);
 
       // Ground projection rail showing full mirror outer clearance along the car + 2m ahead
@@ -400,6 +460,7 @@ export class CockpitAndMirrors {
     camera: THREE.PerspectiveCamera,
     lookOffset: number,
     autoCameraLookOnSteer: boolean,
+    view: { zoom: number; glanceLeft: boolean } = { zoom: 0, glanceLeft: false },
   ): void {
     const vehY = state.y ?? 0;
     const roadPitch = state.roadPitch ?? 0;
@@ -439,12 +500,43 @@ export class CockpitAndMirrors {
     const driverX = Math.min(0.4, this.spec.width * 0.23);
     const yawLook = -lookOffset * 1.05 + (autoCameraLookOnSteer ? -state.steerAngle * 0.35 : 0);
 
+    // Smoothly ease cockpit zoom & left-mirror glance
+    const targetZoom = Math.max(0, Math.min(1, view.zoom));
+    this.zoomVis += (targetZoom - this.zoomVis) * Math.min(1, dt * 6);
+    const targetGlance = view.glanceLeft && viewMode === 'cockpit' ? 1 : 0;
+    this.glanceVis += (targetGlance - this.glanceVis) * Math.min(1, dt * 7);
+    if (Math.abs(targetGlance - this.glanceVis) < 0.002) this.glanceVis = targetGlance;
+    const zf = this.zoomVis;
+    const gf = this.glanceVis * this.glanceVis * (3 - 2 * this.glanceVis);
+
+    let targetFov = 64;
     if (viewMode === 'cockpit') {
-      const localPos = new THREE.Vector3(driverX, this.spec.eyeHeight, 0.08);
-      localPos.applyAxisAngle(new THREE.Vector3(0, 1, 0), -state.heading);
-      camera.position.set(state.x + localPos.x, vehY + this.spec.eyeHeight, state.z + localPos.z);
+      // Pull the viewpoint back & toward the cabin center (max zoom-out frames the left door mirror)
+      const eye = new THREE.Vector3(
+        driverX + (driverX * 0.3 - driverX) * zf - 0.1 * gf,
+        this.spec.eyeHeight + 0.14 * zf,
+        0.08 + 1.4 * zf,
+      );
+      // Direction to the left door mirror glass (for the mirror-glance head turn)
+      const m = this.doorMirrorLocal.left;
+      const mdx = eye.x - m.x;
+      const mdz = eye.z - m.z;
+      const horiz = Math.hypot(mdx, mdz);
+      const yawToMirror = Math.atan2(mdx, mdz);
+      const pitchToMirror = -Math.atan2(eye.y - m.y, horiz);
+      const yaw = yawLook + (yawToMirror - yawLook) * gf;
+      const pitchLocal = -0.04 - 0.05 * zf + (pitchToMirror - (-0.04 - 0.05 * zf)) * gf;
+
+      this.vehicleGroup.updateMatrixWorld(true);
+      const world = this.vehicleGroup.localToWorld(eye.clone());
+      camera.position.copy(world);
       camera.rotation.order = 'YXZ';
-      camera.rotation.set(roadPitch + state.pitch - 0.04, -state.heading + yawLook, 0);
+      camera.rotation.set(roadPitch + state.pitch + pitchLocal, -state.heading + yaw, 0);
+
+      const baseFov = 64 + 14 * zf;
+      const dist = Math.hypot(horiz, eye.y - m.y);
+      const mirrorFov = (2 * Math.atan(0.3 / Math.max(0.5, dist)) * 180) / Math.PI;
+      targetFov = baseFov + (mirrorFov - baseFov) * gf;
     } else if (viewMode === 'hood') {
       const localPos = new THREE.Vector3(0, this.spec.eyeHeight + 0.05, -0.55);
       localPos.applyAxisAngle(new THREE.Vector3(0, 1, 0), -state.heading);
@@ -463,43 +555,70 @@ export class CockpitAndMirrors {
         state.z - Math.cos(state.heading) * 14,
       );
     }
+    if (Math.abs(camera.fov - targetFov) > 0.01) {
+      camera.fov = targetFov;
+      camera.updateProjectionMatrix();
+    }
   }
 
-  public renderMirrors(
+  /**
+   * Phase 1 (before the main render): render each rear-facing mirror camera into its own texture.
+   * In the cockpit view the side mirror textures are shown on the physical 3D door mirrors.
+   */
+  public updateMirrorTextures(
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     slots: MirrorSlotRects,
+    viewMode: CameraViewMode,
   ): void {
-    const canvasRect = renderer.domElement.getBoundingClientRect();
     const prevCockpit = this.cockpitGroup.visible;
     const prevExt = this.exteriorGroup.visible;
     const prevGuide = this.spatialGuideGroup.visible;
-    // Hide own cockpit & X-ray overlay inside mirror reflections so mirrors stay clean
+    // Hide own cockpit, 3D mirrors & X-ray overlay inside reflections (also avoids texture feedback loops)
     this.cockpitGroup.visible = false;
     this.exteriorGroup.visible = false;
     this.spatialGuideGroup.visible = false;
 
-    const pairs: Array<[THREE.PerspectiveCamera, DOMRect | null]> = [
-      [this.leftMirrorCam, slots.left],
-      [this.centerMirrorCam, slots.center],
-      [this.rightMirrorCam, slots.right],
+    const faceAspect = CockpitAndMirrors.MIRROR_FACE_W / CockpitAndMirrors.MIRROR_FACE_H;
+    const jobs: Array<[THREE.PerspectiveCamera, THREE.WebGLRenderTarget, DOMRect | null, boolean]> = [
+      [this.leftMirrorCam, this.leftTarget, slots.left, viewMode === 'cockpit'],
+      [this.centerMirrorCam, this.centerTarget, slots.center, false],
+      [this.rightMirrorCam, this.rightTarget, slots.right, viewMode === 'cockpit'],
     ];
-
-    renderer.setScissorTest(true);
-    for (const [cam, rect] of pairs) {
-      if (!rect || rect.width < 10 || rect.height < 10) continue;
-      cam.aspect = rect.width / rect.height;
-      cam.updateProjectionMatrix();
-
-      // 1. Render rear camera to offscreen texture
-      renderer.setRenderTarget(this.mirrorTarget);
-      renderer.setScissorTest(false);
+    renderer.setScissorTest(false);
+    for (const [cam, target, rect, on3D] of jobs) {
+      let aspect: number;
+      if (on3D) aspect = faceAspect;
+      else if (rect && rect.width >= 10 && rect.height >= 10) aspect = rect.width / rect.height;
+      else continue;
+      if (Math.abs(cam.aspect - aspect) > 1e-3) {
+        cam.aspect = aspect;
+        cam.updateProjectionMatrix();
+      }
+      renderer.setRenderTarget(target);
       renderer.clear();
       renderer.render(scene, cam);
+    }
+    renderer.setRenderTarget(null);
 
-      // 2. Blit horizontally-flipped quad into the exact CSS mirror slot rectangle
-      renderer.setRenderTarget(null);
-      renderer.setScissorTest(true);
+    this.cockpitGroup.visible = prevCockpit;
+    this.exteriorGroup.visible = prevExt;
+    this.spatialGuideGroup.visible = prevGuide;
+  }
+
+  /** Phase 2 (after the main render): blit horizontally-flipped mirror textures into the HUD slots. */
+  public blitMirrorSlots(renderer: THREE.WebGLRenderer, slots: MirrorSlotRects): void {
+    const canvasRect = renderer.domElement.getBoundingClientRect();
+    const pairs: Array<[THREE.WebGLRenderTarget, DOMRect | null]> = [
+      [this.leftTarget, slots.left],
+      [this.centerTarget, slots.center],
+      [this.rightTarget, slots.right],
+    ];
+    renderer.setRenderTarget(null);
+    renderer.setScissorTest(true);
+    for (const [target, rect] of pairs) {
+      if (!rect || rect.width < 10 || rect.height < 10) continue;
+      this.quadMat.map = target.texture;
       const vx = rect.left - canvasRect.left;
       const vy = canvasRect.bottom - rect.bottom;
       renderer.setViewport(vx, vy, rect.width, rect.height);
@@ -507,17 +626,15 @@ export class CockpitAndMirrors {
       renderer.clearDepth();
       renderer.render(this.quadScene, this.quadCam);
     }
-
-    // Restore full viewport
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, canvasRect.width, canvasRect.height);
-    this.cockpitGroup.visible = prevCockpit;
-    this.exteriorGroup.visible = prevExt;
-    this.spatialGuideGroup.visible = prevGuide;
   }
 
   public dispose(): void {
-    this.mirrorTarget.dispose();
+    this.leftTarget.dispose();
+    this.centerTarget.dispose();
+    this.rightTarget.dispose();
     this.quadMat.dispose();
+    for (const m of this.mirrorFaceMats) m.dispose();
   }
 }
