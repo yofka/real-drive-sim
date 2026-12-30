@@ -90,9 +90,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const naviVisibleRef = useRef(true);
   const naviModeCockpitRef = useRef(true);
 
-  const [naviLayout, setNaviLayout] = useState<NaviLayout | null>(() => loadNaviLayout());
-  const naviLayoutRef = useRef<NaviLayout | null>(naviLayout);
-  naviLayoutRef.current = naviLayout;
+  const naviLayoutRef = useRef<NaviLayout | null>(loadNaviLayout());
 
   const dragStateRef = useRef<
     | { kind: 'move'; startX: number; startY: number; origX: number; origY: number; origW: number; origH: number }
@@ -103,7 +101,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const [showHelp, setShowHelp] = useState(false);
 
   const saveNaviLayout = useCallback((layout: NaviLayout | null) => {
-    setNaviLayout(layout);
+    naviLayoutRef.current = layout;
     try {
       if (layout) localStorage.setItem(NAVI_LAYOUT_KEY, JSON.stringify(layout));
       else localStorage.removeItem(NAVI_LAYOUT_KEY);
@@ -233,9 +231,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
   }, [applyNaviDockStyle, saveNaviLayout]);
 
@@ -458,6 +458,15 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             title="左サイドミラーを見る／戻す (M)"
           >
             {hud?.mirrorGlanceLeft ? '前を見る(M)' : '左ミラーを見る(M)'}
+          </button>
+          <button
+            id="peek-signal-btn"
+            type="button"
+            className={`switch-btn ${hud?.peekSignal ? 'active' : ''}`}
+            onClick={() => engineRef.current?.togglePeekSignal()}
+            title="ルームミラーの下・横から信号を見る／戻す (/)"
+          >
+            {hud?.peekSignal ? '視点を戻す(/)' : '信号を見る(/)'}
           </button>
         </div>
       )}
@@ -856,8 +865,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           <div><kbd>Q</kbd>/<kbd>,</kbd> 左 <kbd>E</kbd>/<kbd>.</kbd> 右ウインカー <kbd>O</kbd> 消灯</div>
           <div><kbd>H</kbd> ハザード　<kbd>L</kbd> ライト　<kbd>R</kbd> ワイパー</div>
           <div><kbd>\</kbd> 強アクセル　<kbd>]</kbd> べた踏み</div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
-            <span><kbd>Z</kbd>/<kbd>C</kbd> 目視　<kbd>M</kbd> 左ミラー</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2, gap: 6 }}>
+            <span><kbd>Z</kbd>/<kbd>C</kbd> 目視　<kbd>M</kbd> 左ミラー　<kbd>/</kbd> 信号</span>
             <button
               id="open-shortcut-help-btn"
               type="button"
@@ -916,6 +925,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                   <li><kbd>V</kbd>：視点切替（運転席/ボンネット/俯瞰）</li>
                   <li><kbd>Shift</kbd>+<kbd>-</kbd>：視点 近く　<kbd>Shift</kbd>+<kbd>+</kbd>：視点 引く</li>
                   <li><kbd>M</kbd>：左サイドミラーを見る／戻す</li>
+                  <li><kbd>/</kbd>：ルームミラー横から信号を見る／戻す</li>
                   <li><kbd>T</kbd>：車体透過・cm車両感覚ガイド</li>
                   <li><kbd>?</kbd>：この一覧を表示／閉じる（<kbd>Esc</kbd>）</li>
                 </ul>

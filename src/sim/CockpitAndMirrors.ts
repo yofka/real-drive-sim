@@ -51,9 +51,10 @@ export class CockpitAndMirrors {
   private static readonly MIRROR_FACE_H = 0.145;
   private doorMirrorLocal: { left: THREE.Vector3; right: THREE.Vector3 };
 
-  // Smoothed cockpit viewpoint zoom (0 = driver eye, 1 = pulled back) & left-mirror glance blend
+  // Smoothed cockpit viewpoint zoom (0 = driver eye, 1 = pulled back), left-mirror glance & signal peek blend
   private zoomVis = 0;
   private glanceVis = 0;
+  private peekVis = 0;
 
   constructor(spec: VehicleSpec) {
     this.spec = spec;
@@ -257,14 +258,6 @@ export class CockpitAndMirrors {
     this.wiperRight.add(b2);
     this.wiperRight.position.set(0.06, spec.eyeHeight - 0.22, -0.78);
     this.cockpitGroup.add(this.wiperLeft, this.wiperRight);
-
-    // Center-console navi / smartphone mount on top of the dashboard (the live navi screen is docked here)
-    const mountMat = new THREE.MeshStandardMaterial({ color: 0x0b0f15, roughness: 0.6 });
-    const mountBase = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.025, 0.09), mountMat);
-    mountBase.position.set(0, spec.eyeHeight - 0.2 + 0.0125, -0.56);
-    const mountNeck = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), mountMat);
-    mountNeck.position.set(0, spec.eyeHeight - 0.2 + 0.045, -0.565);
-    this.cockpitGroup.add(mountBase, mountNeck);
 
     // Physical left/right door mirrors showing the live mirrored rear view
     this.cockpitGroup.add(this.buildDoorMirror(-1, this.leftTarget));
@@ -472,7 +465,11 @@ export class CockpitAndMirrors {
     camera: THREE.PerspectiveCamera,
     lookOffset: number,
     autoCameraLookOnSteer: boolean,
-    view: { zoom: number; glanceLeft: boolean } = { zoom: 0, glanceLeft: false },
+    view: { zoom: number; glanceLeft: boolean; peekSignal?: boolean } = {
+      zoom: 0,
+      glanceLeft: false,
+      peekSignal: false,
+    },
   ): void {
     const vehY = state.y ?? 0;
     const roadPitch = state.roadPitch ?? 0;
@@ -512,22 +509,27 @@ export class CockpitAndMirrors {
     const driverX = Math.min(0.4, this.spec.width * 0.23);
     const yawLook = -lookOffset * 1.05 + (autoCameraLookOnSteer ? -state.steerAngle * 0.35 : 0);
 
-    // Smoothly ease cockpit zoom & left-mirror glance
+    // Smoothly ease cockpit zoom, left-mirror glance & peek-at-signal lean
     const targetZoom = Math.max(0, Math.min(1, view.zoom));
     this.zoomVis += (targetZoom - this.zoomVis) * Math.min(1, dt * 6);
     const targetGlance = view.glanceLeft && viewMode === 'cockpit' ? 1 : 0;
     this.glanceVis += (targetGlance - this.glanceVis) * Math.min(1, dt * 7);
     if (Math.abs(targetGlance - this.glanceVis) < 0.002) this.glanceVis = targetGlance;
+    const targetPeek = view.peekSignal && viewMode === 'cockpit' && !view.glanceLeft ? 1 : 0;
+    this.peekVis += (targetPeek - this.peekVis) * Math.min(1, dt * 7);
+    if (Math.abs(targetPeek - this.peekVis) < 0.002) this.peekVis = targetPeek;
     const zf = this.zoomVis;
     const gf = this.glanceVis * this.glanceVis * (3 - 2 * this.glanceVis);
+    const pf = this.peekVis * this.peekVis * (3 - 2 * this.peekVis);
 
     let targetFov = 64;
     if (viewMode === 'cockpit') {
-      // Pull the viewpoint back & toward the cabin center (max zoom-out frames the left door mirror)
+      // Pull the viewpoint back & toward the cabin center (max zoom-out frames the left door mirror).
+      // When peeking at a traffic signal blocked by the room mirror, duck slightly forward & left and look up.
       const eye = new THREE.Vector3(
-        driverX + (driverX * 0.3 - driverX) * zf - 0.1 * gf,
-        this.spec.eyeHeight + 0.14 * zf,
-        0.08 + 1.4 * zf,
+        driverX + (driverX * 0.3 - driverX) * zf - 0.1 * gf - 0.15 * pf,
+        this.spec.eyeHeight + 0.14 * zf - 0.22 * pf,
+        0.08 + 1.4 * zf - 0.12 * pf,
       );
       // Direction to the left door mirror glass (for the mirror-glance head turn)
       const m = this.doorMirrorLocal.left;
@@ -536,8 +538,9 @@ export class CockpitAndMirrors {
       const horiz = Math.hypot(mdx, mdz);
       const yawToMirror = Math.atan2(mdx, mdz);
       const pitchToMirror = -Math.atan2(eye.y - m.y, horiz);
-      const yaw = yawLook + (yawToMirror - yawLook) * gf;
-      const pitchLocal = -0.04 - 0.05 * zf + (pitchToMirror - (-0.04 - 0.05 * zf)) * gf;
+      const yaw = yawLook + (yawToMirror - yawLook) * gf + 0.05 * pf;
+      const basePitch = -0.04 - 0.05 * zf + 0.18 * pf;
+      const pitchLocal = basePitch + (pitchToMirror - basePitch) * gf;
 
       this.vehicleGroup.updateMatrixWorld(true);
       const world = this.vehicleGroup.localToWorld(eye.clone());
@@ -545,7 +548,7 @@ export class CockpitAndMirrors {
       camera.rotation.order = 'YXZ';
       camera.rotation.set(roadPitch + state.pitch + pitchLocal, -state.heading + yaw, 0);
 
-      const baseFov = 64 + 14 * zf;
+      const baseFov = 64 + 14 * zf + 6 * pf;
       const dist = Math.hypot(horiz, eye.y - m.y);
       const mirrorFov = (2 * Math.atan(0.3 / Math.max(0.5, dist)) * 180) / Math.PI;
       targetFov = baseFov + (mirrorFov - baseFov) * gf;

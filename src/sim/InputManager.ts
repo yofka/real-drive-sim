@@ -123,6 +123,7 @@ export type InputAction =
   | 'zoomIn'
   | 'zoomOut'
   | 'mirrorGlanceLeft'
+  | 'peekSignal'
   | 'toggleHelp';
 
 export function normalizePedalAxis(raw: number, rest: number, full: number): number {
@@ -180,6 +181,11 @@ export class InputManager {
       if (e.key === '?') {
         e.preventDefault();
         this.onAction('toggleHelp');
+        return;
+      }
+      if (e.key === '/' && !e.shiftKey) {
+        e.preventDefault();
+        this.onAction('peekSignal');
         return;
       }
       // Cockpit viewpoint zoom: Shift+"-" = zoom in (closer), Shift+"+" = zoom out (pull back)

@@ -51,6 +51,7 @@ export interface HudSnapshot {
   transparentGuide: boolean;
   cockpitZoom: number;
   mirrorGlanceLeft: boolean;
+  peekSignal: boolean;
   spatialClearance: SpatialClearanceTelemetry;
   nextFeature: { feature: RouteFeature; distanceMeters: number } | null;
   navGuidance: CarNavGuidance;
@@ -101,6 +102,7 @@ export class SimEngine {
   private transparentGuide = false;
   private cockpitZoom = loadCockpitZoom();
   private mirrorGlanceLeft = false;
+  private peekSignal = false;
   private paused = false;
   private finished = false;
   private rafId = 0;
@@ -276,7 +278,18 @@ export class SimEngine {
 
   public toggleMirrorGlanceLeft(): void {
     this.mirrorGlanceLeft = !this.mirrorGlanceLeft;
-    if (this.mirrorGlanceLeft && this.viewMode !== 'cockpit') this.viewMode = 'cockpit';
+    if (this.mirrorGlanceLeft) {
+      this.peekSignal = false;
+      if (this.viewMode !== 'cockpit') this.viewMode = 'cockpit';
+    }
+  }
+
+  public togglePeekSignal(): void {
+    this.peekSignal = !this.peekSignal;
+    if (this.peekSignal) {
+      this.mirrorGlanceLeft = false;
+      if (this.viewMode !== 'cockpit') this.viewMode = 'cockpit';
+    }
   }
 
   public handleAction(action: InputAction): void {
@@ -289,6 +302,7 @@ export class SimEngine {
     else if (action === 'zoomIn') this.setCockpitZoom(this.cockpitZoom - 0.2);
     else if (action === 'zoomOut') this.setCockpitZoom(this.cockpitZoom + 0.2);
     else if (action === 'mirrorGlanceLeft') this.toggleMirrorGlanceLeft();
+    else if (action === 'peekSignal') this.togglePeekSignal();
     else if (action === 'shiftP') this.physics.setGear('P', 1);
     else if (action === 'shiftR') this.physics.setGear('R', 1);
     else if (action === 'shiftN') this.physics.setGear('N', 1);
@@ -397,7 +411,7 @@ export class SimEngine {
       this.camera,
       input.lookOffset,
       this.config.autoCameraLookOnSteer,
-      { zoom: this.cockpitZoom, glanceLeft: this.mirrorGlanceLeft },
+      { zoom: this.cockpitZoom, glanceLeft: this.mirrorGlanceLeft, peekSignal: this.peekSignal },
     );
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
@@ -457,6 +471,7 @@ export class SimEngine {
         transparentGuide: this.transparentGuide,
         cockpitZoom: this.cockpitZoom,
         mirrorGlanceLeft: this.mirrorGlanceLeft,
+        peekSignal: this.peekSignal,
         spatialClearance,
         nextFeature: nextF
           ? { feature: nextF, distanceMeters: Math.round(nextF.s - this.physics.state.s) }
