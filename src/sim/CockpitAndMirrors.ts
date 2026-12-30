@@ -11,12 +11,27 @@ export class CockpitAndMirrors {
   public vehicleGroup = new THREE.Group();
   private cockpitGroup = new THREE.Group();
   private exteriorGroup = new THREE.Group();
+  private spatialGuideGroup = new THREE.Group();
   private steeringWheel = new THREE.Group();
   private wiperLeft = new THREE.Group();
   private wiperRight = new THREE.Group();
   private headlightLeft: THREE.SpotLight;
   private headlightRight: THREE.SpotLight;
   private spec: VehicleSpec;
+
+  // Materials switched between opaque and semi-transparent in X-Ray vehicle-width mode
+  private dashMat!: THREE.MeshStandardMaterial;
+  private hoodMat!: THREE.MeshStandardMaterial;
+  private pillarMat!: THREE.MeshStandardMaterial;
+  private exteriorBodyMat!: THREE.MeshStandardMaterial;
+  private exteriorCabinMat!: THREE.MeshStandardMaterial;
+
+  // Steerable front wheel pivots + dynamic predicted path lines
+  private frontLeftWheelPivot = new THREE.Group();
+  private frontRightWheelPivot = new THREE.Group();
+  private leftPathLine!: THREE.Line;
+  private rightPathLine!: THREE.Line;
+  private transparentGuide = false;
 
   // Live mirror cameras + render targets + screen-space horizontal-flip quad
   private leftMirrorCam: THREE.PerspectiveCamera;
@@ -32,7 +47,9 @@ export class CockpitAndMirrors {
     this.spec = spec;
     this.buildCockpit(spec);
     this.buildExterior(spec);
-    this.vehicleGroup.add(this.cockpitGroup, this.exteriorGroup);
+    this.buildSpatialGuide(spec);
+    this.spatialGuideGroup.visible = false;
+    this.vehicleGroup.add(this.cockpitGroup, this.exteriorGroup, this.spatialGuideGroup);
 
     // Working headlights
     this.headlightLeft = this.createHeadlight(-spec.width * 0.35, -spec.length * 0.45);
@@ -72,6 +89,24 @@ export class CockpitAndMirrors {
     this.quadScene.add(new THREE.Mesh(quadGeo, this.quadMat));
   }
 
+  public setTransparentGuide(enabled: boolean): void {
+    this.transparentGuide = enabled;
+    this.spatialGuideGroup.visible = enabled;
+
+    const applyGhost = (mat: THREE.MeshStandardMaterial, ghostOpacity: number) => {
+      mat.transparent = enabled;
+      mat.opacity = enabled ? ghostOpacity : 1.0;
+      mat.depthWrite = !enabled;
+      mat.needsUpdate = true;
+    };
+
+    applyGhost(this.hoodMat, 0.18);
+    applyGhost(this.dashMat, 0.24);
+    applyGhost(this.pillarMat, 0.32);
+    applyGhost(this.exteriorBodyMat, 0.25);
+    applyGhost(this.exteriorCabinMat, 0.22);
+  }
+
   private createHeadlight(x: number, z: number): THREE.SpotLight {
     const light = new THREE.SpotLight(0xfff6dc, 0, 75, Math.PI / 4.2, 0.45, 1.3);
     light.position.set(x, 0.72, z);
@@ -80,18 +115,18 @@ export class CockpitAndMirrors {
   }
 
   private buildCockpit(spec: VehicleSpec): void {
-    const dashMat = new THREE.MeshStandardMaterial({ color: 0x1e242d, roughness: 0.8 });
-    const hoodMat = new THREE.MeshStandardMaterial({
+    this.dashMat = new THREE.MeshStandardMaterial({ color: 0x1e242d, roughness: 0.8 });
+    this.hoodMat = new THREE.MeshStandardMaterial({
       color: 0xe8edf3,
       roughness: 0.35,
       metalness: 0.2,
     });
-    const pillarMat = new THREE.MeshStandardMaterial({ color: 0x262e39, roughness: 0.85 });
+    this.pillarMat = new THREE.MeshStandardMaterial({ color: 0x262e39, roughness: 0.85 });
 
     // Vehicle-width-accurate hood (crucial for Japanese left-curb & narrow-road width sense!)
     const hood = new THREE.Mesh(
       new THREE.BoxGeometry(spec.width * 0.96, 0.14, spec.hoodLength),
-      hoodMat,
+      this.hoodMat,
     );
     hood.position.set(0, spec.eyeHeight - 0.36, -0.75 - spec.hoodLength / 2);
     this.cockpitGroup.add(hood);
@@ -107,18 +142,18 @@ export class CockpitAndMirrors {
     // Dashboard across cabin
     const dash = new THREE.Mesh(
       new THREE.BoxGeometry(spec.width * 0.94, 0.28, 0.52),
-      dashMat,
+      this.dashMat,
     );
     dash.position.set(0, spec.eyeHeight - 0.34, -0.58);
     this.cockpitGroup.add(dash);
 
     // Left and right A-pillars
     const pillarGeo = new THREE.BoxGeometry(0.075, 0.85, 0.09);
-    const leftPillar = new THREE.Mesh(pillarGeo, pillarMat);
+    const leftPillar = new THREE.Mesh(pillarGeo, this.pillarMat);
     leftPillar.position.set(-spec.width * 0.45, spec.eyeHeight + 0.05, -0.55);
     leftPillar.rotation.x = 0.48;
     leftPillar.rotation.z = -0.14;
-    const rightPillar = new THREE.Mesh(pillarGeo, pillarMat);
+    const rightPillar = new THREE.Mesh(pillarGeo, this.pillarMat);
     rightPillar.position.set(spec.width * 0.45, spec.eyeHeight + 0.05, -0.55);
     rightPillar.rotation.x = 0.48;
     rightPillar.rotation.z = 0.14;
@@ -165,22 +200,197 @@ export class CockpitAndMirrors {
   }
 
   private buildExterior(spec: VehicleSpec): void {
-    const bodyMat = new THREE.MeshStandardMaterial({
+    this.exteriorBodyMat = new THREE.MeshStandardMaterial({
       color: 0xe2e8f0,
       roughness: 0.32,
       metalness: 0.22,
     });
+    this.exteriorCabinMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.2,
+      metalness: 0.35,
+    });
     const lower = new THREE.Mesh(
       new THREE.BoxGeometry(spec.width, 0.74, spec.length),
-      bodyMat,
+      this.exteriorBodyMat,
     );
     lower.position.y = 0.62;
     const cabin = new THREE.Mesh(
       new THREE.BoxGeometry(spec.width * 0.88, 0.62, spec.length * 0.56),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.2, metalness: 0.35 }),
+      this.exteriorCabinMat,
     );
     cabin.position.set(0, 1.24, 0.15);
     this.exteriorGroup.add(lower, cabin);
+  }
+
+  /**
+   * Build ClearSight / X-Ray Vehicle Spatial Awareness Overlay:
+   * - 4 visible 3D tires (front two swivel live with steering angle!)
+   * - Luminous front bumper bar + left/right corner beacons
+   * - Body-width rails + Door-mirror (+18cm) outer clearance rails
+   * - Dynamic Ackermann predicted path curves on the road ahead
+   */
+  private buildSpatialGuide(spec: VehicleSpec): void {
+    const hw = spec.width / 2;
+    const hl = spec.length / 2;
+    const frontAxleZ = -spec.wheelbase / 2;
+    const rearAxleZ = spec.wheelbase / 2;
+    const wheelX = hw - 0.14;
+
+    const makeTire = (accentHex: number) => {
+      const g = new THREE.Group();
+      const tireGeo = new THREE.CylinderGeometry(0.31, 0.31, 0.22, 18);
+      tireGeo.rotateZ(Math.PI / 2);
+      const tire = new THREE.Mesh(
+        tireGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0x1e293b,
+          emissive: accentHex,
+          emissiveIntensity: 0.35,
+          roughness: 0.6,
+        }),
+      );
+      tire.position.y = 0.31;
+      g.add(tire);
+
+      // Luminous tread band + ground contact patch so driver sees exact tire-to-white-line alignment
+      const patch = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.24, 0.66),
+        new THREE.MeshBasicMaterial({
+          color: accentHex,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: true,
+        }),
+      );
+      patch.rotation.x = -Math.PI / 2;
+      patch.position.y = 0.06;
+      g.add(patch);
+      return g;
+    };
+
+    // Front steerable wheels (Left = bright cyan, Right = bright amber)
+    this.frontLeftWheelPivot.position.set(-wheelX, 0, frontAxleZ);
+    this.frontLeftWheelPivot.add(makeTire(0x38bdf8));
+    this.frontRightWheelPivot.position.set(wheelX, 0, frontAxleZ);
+    this.frontRightWheelPivot.add(makeTire(0xf59e0b));
+
+    const rearLeft = makeTire(0x38bdf8);
+    rearLeft.position.set(-wheelX, 0, rearAxleZ);
+    const rearRight = makeTire(0xf59e0b);
+    rearRight.position.set(wheelX, 0, rearAxleZ);
+
+    this.spatialGuideGroup.add(
+      this.frontLeftWheelPivot,
+      this.frontRightWheelPivot,
+      rearLeft,
+      rearRight,
+    );
+
+    // Front bumper visible 3D bar + ground projection line
+    const bumperCyanMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+    const frontBumperBar = new THREE.Mesh(new THREE.BoxGeometry(spec.width, 0.07, 0.08), bumperCyanMat);
+    frontBumperBar.position.set(0, 0.34, -hl);
+    this.spatialGuideGroup.add(frontBumperBar);
+
+    const frontGroundBar = new THREE.Mesh(new THREE.PlaneGeometry(spec.width, 0.08), bumperCyanMat);
+    frontGroundBar.rotation.x = -Math.PI / 2;
+    frontGroundBar.position.set(0, 0.062, -hl);
+    this.spatialGuideGroup.add(frontGroundBar);
+
+    // Vertical corner beacons at front bumper edges (left & right width limits)
+    const cornerPostGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.52, 8);
+    const flPost = new THREE.Mesh(cornerPostGeo, bumperCyanMat);
+    flPost.position.set(-hw, 0.32, -hl);
+    const frPost = new THREE.Mesh(cornerPostGeo, bumperCyanMat);
+    frPost.position.set(hw, 0.32, -hl);
+    this.spatialGuideGroup.add(flPost, frPost);
+
+    // Stop-line distance reference bars (1.0m ahead of front bumper)
+    const stopRefBar = new THREE.Mesh(
+      new THREE.PlaneGeometry(spec.width, 0.04),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.7 }),
+    );
+    stopRefBar.rotation.x = -Math.PI / 2;
+    stopRefBar.position.set(0, 0.058, -hl - 1.0);
+    this.spatialGuideGroup.add(stopRefBar);
+
+    // Door Mirror Outer Clearance Markers (+18cm beyond body width on both sides!)
+    const mirrorAmberMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.88,
+    });
+    const mirrorOuterX = hw + 0.18;
+    for (const side of [-1, 1] as const) {
+      // Side mirror housing highlight
+      const mirrorBox = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.14), mirrorAmberMat);
+      mirrorBox.position.set(side * (hw + 0.09), spec.eyeHeight - 0.18, -0.45);
+      this.spatialGuideGroup.add(mirrorBox);
+
+      // Ground projection rail showing full mirror outer clearance along the car + 2m ahead
+      const rail = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.05, spec.length + 2.2),
+        mirrorAmberMat,
+      );
+      rail.rotation.x = -Math.PI / 2;
+      rail.position.set(side * mirrorOuterX, 0.056, -1.1);
+      this.spatialGuideGroup.add(rail);
+
+      // Body-width side rail (cyan)
+      const bodyRail = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.045, spec.length),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65 }),
+      );
+      bodyRail.rotation.x = -Math.PI / 2;
+      bodyRail.position.set(side * hw, 0.057, 0);
+      this.spatialGuideGroup.add(bodyRail);
+    }
+
+    // Dynamic steering-coupled predicted path curves (updated every frame in sync())
+    const initPts = Array.from({ length: 16 }, () => new THREE.Vector3());
+    this.leftPathLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(initPts),
+      new THREE.LineBasicMaterial({ color: 0x38bdf8 }),
+    );
+    this.rightPathLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(initPts),
+      new THREE.LineBasicMaterial({ color: 0xf59e0b }),
+    );
+    this.spatialGuideGroup.add(this.leftPathLine, this.rightPathLine);
+  }
+
+  private updatePredictedPaths(steerAngle: number): void {
+    const hw = this.spec.width / 2;
+    const startZ = -this.spec.length / 2;
+    const kappa = Math.tan(steerAngle) / this.spec.wheelbase; // curvature (+ turns right)
+    const steps = 16;
+    const maxArc = 7.0;
+
+    const updateCurve = (line: THREE.Line, sideX: number) => {
+      const pos = line.geometry.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < steps; i++) {
+        const s = (i / (steps - 1)) * maxArc;
+        let lx: number;
+        let lz: number;
+        if (Math.abs(kappa) < 0.002) {
+          lx = sideX;
+          lz = startZ - s;
+        } else {
+          const R = 1 / kappa;
+          const theta = s * kappa;
+          // Center of turn lies at (R, 0) in vehicle local XZ where -Z is forward
+          const rSide = R - sideX;
+          lx = R - rSide * Math.cos(theta);
+          lz = startZ - rSide * Math.sin(theta);
+        }
+        pos.setXYZ(i, lx, 0.065, lz);
+      }
+      pos.needsUpdate = true;
+    };
+
+    updateCurve(this.leftPathLine, -hw);
+    updateCurve(this.rightPathLine, hw);
   }
 
   public sync(
@@ -197,6 +407,13 @@ export class CockpitAndMirrors {
 
     // Steering wheel & wipers
     this.steeringWheel.rotation.z = -state.wheelSteerVisual;
+    if (this.transparentGuide) {
+      // Swivel visible 3D front tires & update road trajectory curve!
+      this.frontLeftWheelPivot.rotation.y = -state.steerAngle;
+      this.frontRightWheelPivot.rotation.y = -state.steerAngle;
+      this.updatePredictedPaths(state.steerAngle);
+    }
+
     if (state.wipersOn) {
       this.wiperPhase += dt * 4.4;
       const sweep = (Math.sin(this.wiperPhase) * 0.5 + 0.5) * 1.15;
@@ -254,9 +471,11 @@ export class CockpitAndMirrors {
     const canvasRect = renderer.domElement.getBoundingClientRect();
     const prevCockpit = this.cockpitGroup.visible;
     const prevExt = this.exteriorGroup.visible;
-    // Hide own cockpit inside mirror reflections so mirrors have unobstructed rear visibility
+    const prevGuide = this.spatialGuideGroup.visible;
+    // Hide own cockpit & X-ray overlay inside mirror reflections so mirrors stay clean
     this.cockpitGroup.visible = false;
     this.exteriorGroup.visible = false;
+    this.spatialGuideGroup.visible = false;
 
     const pairs: Array<[THREE.PerspectiveCamera, DOMRect | null]> = [
       [this.leftMirrorCam, slots.left],
@@ -292,6 +511,7 @@ export class CockpitAndMirrors {
     renderer.setViewport(0, 0, canvasRect.width, canvasRect.height);
     this.cockpitGroup.visible = prevCockpit;
     this.exteriorGroup.visible = prevExt;
+    this.spatialGuideGroup.visible = prevGuide;
   }
 
   public dispose(): void {

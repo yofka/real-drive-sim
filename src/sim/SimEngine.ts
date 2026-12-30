@@ -21,6 +21,10 @@ import { ReplayRecorder } from './ReplayRecorder';
 import { RoadBuilder } from './RoadBuilder';
 import { RuleEngine, type StopSignStatus } from './RuleEngine';
 import { SceneryBuilder } from './SceneryBuilder';
+import {
+  computeSpatialClearance,
+  type SpatialClearanceTelemetry,
+} from './SpatialClearance';
 import { TrafficSimulation, getSignalColorAtTime } from './TrafficAI';
 import { VehiclePhysics } from './VehiclePhysics';
 
@@ -33,6 +37,8 @@ export interface HudSnapshot {
   remainingMeters: number;
   elapsedSec: number;
   viewMode: CameraViewMode;
+  transparentGuide: boolean;
+  spatialClearance: SpatialClearanceTelemetry;
   nextFeature: { feature: RouteFeature; distanceMeters: number } | null;
   navGuidance: CarNavGuidance;
   stopStatus: StopSignStatus | null;
@@ -73,6 +79,7 @@ export class SimEngine {
 
   private agentVisuals = new Map<string, AgentVisual>();
   private viewMode: CameraViewMode = 'cockpit';
+  private transparentGuide = false;
   private paused = false;
   private finished = false;
   private rafId = 0;
@@ -231,6 +238,11 @@ export class SimEngine {
     this.physics.setGear(gear, 1);
   }
 
+  public toggleSpatialGuide(): void {
+    this.transparentGuide = !this.transparentGuide;
+    this.cockpit.setTransparentGuide(this.transparentGuide);
+  }
+
   public handleAction(action: InputAction): void {
     const order: GearPosition[] = ['P', 'R', 'N', 'D'];
     if (action === 'leftBlinker') this.physics.toggleBlinker('left');
@@ -251,6 +263,8 @@ export class SimEngine {
     } else if (action === 'cameraToggle') {
       const camOrder: CameraViewMode[] = ['cockpit', 'hood', 'chase'];
       this.viewMode = camOrder[(camOrder.indexOf(this.viewMode) + 1) % camOrder.length];
+    } else if (action === 'toggleSpatialGuide') {
+      this.toggleSpatialGuide();
     } else if (action === 'parkingBrake') {
       this.physics.state.parkingBrakeOn = !this.physics.state.parkingBrakeOn;
     } else if (action === 'headlights') {
@@ -363,6 +377,12 @@ export class SimEngine {
       const nextF = this.route.features.find(
         (f) => f.s > this.physics.state.s + 2 && f.s <= this.config.segmentEndS,
       );
+      const spatialClearance = computeSpatialClearance(
+        this.physics.state,
+        this.physics.spec,
+        sample,
+        this.traffic.agents,
+      );
 
       this.callbacks.onHudUpdate({
         vehicle: { ...this.physics.state },
@@ -373,6 +393,8 @@ export class SimEngine {
         remainingMeters: Math.max(0, Math.round(this.config.segmentEndS - this.physics.state.s)),
         elapsedSec: this.simTimeSec,
         viewMode: this.viewMode,
+        transparentGuide: this.transparentGuide,
+        spatialClearance,
         nextFeature: nextF
           ? { feature: nextF, distanceMeters: Math.round(nextF.s - this.physics.state.s) }
           : null,

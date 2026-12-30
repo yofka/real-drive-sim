@@ -377,10 +377,89 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
+      {/* Vehicle Width & Centimeter Clearance HUD Bar (visible when 車体透過(T) is ON) */}
+      {hud?.transparentGuide && !showPreDriveOverlay && (
+        <div className="spatial-clearance-bar" role="status" aria-label="車両感覚 cm ガイド">
+          {/* 1. Lane Center Alignment Gauge */}
+          <div className="lane-gauge-wrap">
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem' }}>
+              <span>車線中央バランス</span>
+              <strong
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  color:
+                    hud.spatialClearance.laneStatus === 'centered'
+                      ? '#4ade80'
+                      : hud.spatialClearance.laneStatus === 'edge_warning'
+                        ? '#f87171'
+                        : '#fbbf24',
+                }}
+              >
+                {Math.abs(hud.spatialClearance.laneCenterOffsetCm) <= 10
+                  ? '中央 ◎'
+                  : hud.spatialClearance.laneCenterOffsetCm < 0
+                    ? `左へ ${Math.abs(hud.spatialClearance.laneCenterOffsetCm)}cm`
+                    : `右へ ${hud.spatialClearance.laneCenterOffsetCm}cm`}
+              </strong>
+            </div>
+            <div className="lane-gauge-track">
+              <div className="lane-gauge-center" />
+              <div
+                className="lane-gauge-car"
+                style={{
+                  left: `${Math.max(
+                    8,
+                    Math.min(92, 50 + (hud.spatialClearance.laneCenterOffsetCm / 85) * 42),
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+
+          {/* 2. Left road edge cm readout */}
+          <span
+            className={`clearance-chip ${
+              hud.spatialClearance.leftEdgeCm < 15
+                ? 'danger'
+                : hud.spatialClearance.leftEdgeCm <= 65
+                  ? 'safe'
+                  : 'caution'
+            }`}
+          >
+            左白線 {hud.spatialClearance.leftEdgeCm} cm
+          </span>
+
+          {/* 3. Real-time Passing Vehicle / Obstacle Body & Door-Mirror cm Readout */}
+          {hud.spatialClearance.nearestHazard ? (
+            <span className={`clearance-chip ${hud.spatialClearance.nearestHazard.severity}`}>
+              {hud.spatialClearance.nearestHazard.side === 'left' ? '← 左' : '右 →'}{' '}
+              {hud.spatialClearance.nearestHazard.label}：ボディ{' '}
+              {Math.max(0, hud.spatialClearance.nearestHazard.bodyGapCm)}cm ／ ミラー{' '}
+              {hud.spatialClearance.nearestHazard.mirrorGapCm <= 0
+                ? '接触注意!'
+                : `${hud.spatialClearance.nearestHazard.mirrorGapCm}cm`}
+            </span>
+          ) : (
+            <span className="clearance-chip">
+              水色＝ボディ・前輪 ／ 橙＝ドアミラー外端(+18cm)
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Bottom Instrument Cluster */}
       <div className="hud-bottom-bar">
         {/* Left: In-car switches */}
         <div className="vehicle-switches">
+          <button
+            id="toggle-spatial-guide-btn"
+            type="button"
+            className={`switch-btn ${hud?.transparentGuide ? 'active' : ''}`}
+            onClick={() => engineRef.current?.toggleSpatialGuide()}
+            title="車体を半透明にして前輪タイヤ・バンパー・ドアミラー幅とcm距離を表示 (T)"
+          >
+            <Eye size={13} /> 車体透過(T)
+          </button>
           <button
             type="button"
             className={`switch-btn ${hud?.vehicle.seatbeltOn ? 'active' : 'warn'}`}

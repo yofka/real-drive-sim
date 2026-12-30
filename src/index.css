@@ -1507,3 +1507,93 @@ input[type='range'] {
   color: #ffffff;
 }
 
+/* Vehicle Width & Centimeter Spatial Clearance HUD Bar */
+.spatial-clearance-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 112px;
+  transform: translateX(-50%);
+  z-index: 19;
+  background: rgba(13, 20, 31, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 12px;
+  padding: 7px 14px;
+  color: #f1f5f9;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 32px);
+  font-size: 0.78rem;
+}
+
+.lane-gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 142px;
+}
+
+.lane-gauge-track {
+  position: relative;
+  height: 8px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.lane-gauge-center {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: 50%;
+  width: 2px;
+  background: #4ade80;
+  transform: translateX(-50%);
+}
+
+.lane-gauge-car {
+  position: absolute;
+  top: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #ffffff;
+  transform: translateX(-50%);
+  transition: left 0.08s linear;
+}
+
+.clearance-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 0.78rem;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.clearance-chip.safe {
+  background: rgba(22, 131, 74, 0.25);
+  border-color: rgba(74, 222, 128, 0.5);
+  color: #bbf7d0;
+}
+
+.clearance-chip.caution {
+  background: rgba(217, 119, 6, 0.32);
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fde68a;
+}
+
+.clearance-chip.danger {
+  background: rgba(201, 42, 42, 0.45);
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #fecaca;
+}
+
+

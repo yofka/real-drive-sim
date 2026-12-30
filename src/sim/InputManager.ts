@@ -114,6 +114,7 @@ export type InputAction =
   | 'shiftUp'
   | 'shiftDown'
   | 'cameraToggle'
+  | 'toggleSpatialGuide'
   | 'parkingBrake'
   | 'headlights'
   | 'wipers'
@@ -176,6 +177,7 @@ export class InputManager {
       }
       // Vehicle controls
       else if (code === 'KeyV') this.onAction('cameraToggle');
+      else if (code === 'KeyT') this.onAction('toggleSpatialGuide');
       else if (code === 'KeyP') this.onAction('parkingBrake');
       else if (code === 'KeyL') this.onAction('headlights');
       else if (code === 'KeyR') this.onAction('wipers');
