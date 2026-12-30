@@ -67,6 +67,8 @@ export interface SimCallbacks {
   onCoachMessage: (msg: CoachMessage) => void;
   onFinish: (summary: DriveSessionSummary) => void;
   getMirrorRects: () => MirrorSlotRects;
+  /** Called every frame with the dashboard navi mount position (CSS px) for docking the navi screen */
+  onNaviDock?: (anchor: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => void;
 }
 
 export class SimEngine {
@@ -393,6 +395,12 @@ export class SimEngine {
     );
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
+    if (this.callbacks.onNaviDock) {
+      const el = this.renderer.domElement;
+      const a = this.cockpit.getNaviDockAnchor(this.camera, this.viewMode, el.clientWidth, el.clientHeight);
+      this.callbacks.onNaviDock({ ...a, cockpit: this.viewMode === 'cockpit' });
+    }
+
     const mirrorRects = this.callbacks.getMirrorRects();
     if (this.viewMode !== 'chase') {
       this.cockpit.updateMirrorTextures(this.renderer, this.scene, mirrorRects, this.viewMode);

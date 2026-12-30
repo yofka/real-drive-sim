@@ -1680,3 +1680,28 @@ input[type='range'] {
 }
 
 
+
+/* Navi / smartphone docked on the dashboard center-console mount (cockpit view) */
+.navi-dock {
+  position: absolute;
+  z-index: 20;
+  transform-origin: 50% 100%;
+  transition: opacity 0.18s ease, scale 0.15s ease;
+}
+
+.navi-dock[data-mode='fallback'] {
+  top: calc(132px + (var(--mirror-scale, 1) - 1) * 112px);
+  left: 16px;
+}
+
+.navi-dock .carnavi-unit,
+.navi-dock .carnavi-collapsed {
+  position: relative;
+  top: auto;
+  left: auto;
+}
+
+.navi-dock[data-mode='dash'] .carnavi-unit {
+  border-radius: 14px 14px 8px 8px;
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+}

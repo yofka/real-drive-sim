@@ -254,6 +254,14 @@ export class CockpitAndMirrors {
     this.wiperRight.position.set(0.06, spec.eyeHeight - 0.22, -0.78);
     this.cockpitGroup.add(this.wiperLeft, this.wiperRight);
 
+    // Center-console navi / smartphone mount on top of the dashboard (the live navi screen is docked here)
+    const mountMat = new THREE.MeshStandardMaterial({ color: 0x0b0f15, roughness: 0.6 });
+    const mountBase = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.025, 0.09), mountMat);
+    mountBase.position.set(0, spec.eyeHeight - 0.2 + 0.0125, -0.56);
+    const mountNeck = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), mountMat);
+    mountNeck.position.set(0, spec.eyeHeight - 0.2 + 0.045, -0.565);
+    this.cockpitGroup.add(mountBase, mountNeck);
+
     // Physical left/right door mirrors showing the live mirrored rear view
     this.cockpitGroup.add(this.buildDoorMirror(-1, this.leftTarget));
     this.cockpitGroup.add(this.buildDoorMirror(1, this.rightTarget));
@@ -559,6 +567,32 @@ export class CockpitAndMirrors {
       camera.fov = targetFov;
       camera.updateProjectionMatrix();
     }
+  }
+
+  /**
+   * Screen-space anchor of the dashboard navi mount (center console, on top of the dash).
+   * Returns CSS pixel coords of the mount's top-center, a perspective scale, and visibility.
+   */
+  public getNaviDockAnchor(
+    camera: THREE.PerspectiveCamera,
+    viewMode: CameraViewMode,
+    widthPx: number,
+    heightPx: number,
+  ): { x: number; y: number; scale: number; visible: boolean } {
+    if (viewMode !== 'cockpit') return { x: 0, y: 0, scale: 1, visible: false };
+    const local = new THREE.Vector3(0, this.spec.eyeHeight - 0.2 + 0.062, -0.56);
+    this.vehicleGroup.updateMatrixWorld(true);
+    const world = this.vehicleGroup.localToWorld(local);
+    const dist = world.distanceTo(camera.position);
+    const ndc = world.clone().project(camera);
+    const x = (ndc.x * 0.5 + 0.5) * widthPx;
+    const y = (-ndc.y * 0.5 + 0.5) * heightPx;
+    const inView = ndc.z < 1 && ndc.x > -1.05 && ndc.x < 1.05 && ndc.y > -1.4 && ndc.y < 1.05;
+    // Reference distance = driver's eye at default zoom; shrink as the viewpoint is pulled back
+    const fovScale = Math.tan((64 * Math.PI) / 360) / Math.tan((camera.fov * Math.PI) / 360);
+    // Real dash-mounted screens look compact: 0.68x at the driver's eye, shrinking as the view is pulled back
+    const scale = Math.max(0.45, Math.min(0.68, (0.53 / Math.max(0.3, dist)) * fovScale));
+    return { x, y, scale, visible: inView && this.glanceVis < 0.35 };
   }
 
   /**

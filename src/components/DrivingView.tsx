@@ -57,6 +57,44 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const centerMirrorRef = useRef<HTMLDivElement | null>(null);
   const rightMirrorRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SimEngine | null>(null);
+  const naviDockRef = useRef<HTMLDivElement | null>(null);
+  const naviHoverRef = useRef(false);
+
+  // Dock the navi screen onto the dashboard center-console mount (updated every frame, no React re-render)
+  const handleNaviDock = useCallback(
+    (a: { x: number; y: number; scale: number; visible: boolean; cockpit: boolean }) => {
+      const el = naviDockRef.current;
+      if (!el) return;
+      if (!a.cockpit) {
+        if (el.dataset.mode !== 'fallback') {
+          el.dataset.mode = 'fallback';
+          el.style.left = '';
+          el.style.top = '';
+          el.style.transform = '';
+          el.style.opacity = '';
+          el.style.pointerEvents = '';
+        }
+        return;
+      }
+      el.dataset.mode = 'dash';
+      const host = el.parentElement;
+      const H = host?.clientHeight ?? window.innerHeight;
+      const W = host?.clientWidth ?? window.innerWidth;
+      // Hovering the dashboard screen enlarges it temporarily so its buttons are easy to operate
+      const scale = naviHoverRef.current && a.visible ? 1 : a.scale;
+      const boxW = el.offsetWidth * scale;
+      // Keep the screen above the bottom instrument bar and inside the viewport
+      const bottomLimit = H - 118;
+      const y = Math.min(a.y, bottomLimit);
+      const x = Math.max(boxW / 2 + 8, Math.min(W - boxW / 2 - 8, a.x));
+      el.style.left = `${x.toFixed(1)}px`;
+      el.style.top = `${y.toFixed(1)}px`;
+      el.style.transform = `translate(-50%, -100%) scale(${scale.toFixed(3)})`;
+      el.style.opacity = a.visible ? '1' : '0';
+      el.style.pointerEvents = a.visible ? '' : 'none';
+    },
+    [],
+  );
 
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [coachMsg, setCoachMsg] = useState<CoachMessage | null>(null);
@@ -110,6 +148,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       onCoachMessage: (msg) => setCoachMsg(msg),
       onFinish,
       getMirrorRects,
+      onNaviDock: handleNaviDock,
     });
     engineRef.current = engine;
 
@@ -117,7 +156,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       engine.dispose();
       engineRef.current = null;
     };
-  }, [route, config, getMirrorRects, onFinish]);
+  }, [route, config, getMirrorRects, handleNaviDock, onFinish]);
 
   useEffect(() => {
     engineRef.current?.setWheelCalibration(wheelCalibration);
@@ -256,6 +295,17 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
 
       {/* Live Dashboard Car Navi / Smartphone Navi (Heading-Up / North-Up + Turn-by-Turn Voice) */}
       {hud && (
+        <div
+          ref={naviDockRef}
+          className="navi-dock"
+          data-mode="fallback"
+          onMouseEnter={() => {
+            naviHoverRef.current = true;
+          }}
+          onMouseLeave={() => {
+            naviHoverRef.current = false;
+          }}
+        >
         <CarNaviWidget
           route={route}
           vehicle={hud.vehicle}
@@ -268,6 +318,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           onToggleVoice={() => setNaviVoiceOn((v) => !v)}
           onRepeatVoice={() => engineRef.current?.repeatNaviGuidance()}
         />
+        </div>
       )}
 
       {/* Top-Right Score & Session Controls */}
