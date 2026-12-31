@@ -10,9 +10,9 @@ export function applyElevationProfile(
   samples: RouteSample[],
   stationS: number[],
   stationElevMeters: number[],
-): void {
+): number | null {
   if (samples.length < 2 || stationS.length < 2 || stationS.length !== stationElevMeters.length) {
-    return;
+    return null;
   }
 
   const baseElev = stationElevMeters[0];
@@ -70,6 +70,8 @@ export function applyElevationProfile(
     const ds = Math.max(0.5, next.s - prev.s);
     samples[i].grade = Math.max(-MAX_GRADE, Math.min(MAX_GRADE, (next.y - prev.y) / ds));
   }
+
+  return baseElev + offset0;
 }
 
 /**
@@ -101,16 +103,21 @@ export function applySyntheticYokohamaHills(samples: RouteSample[]): void {
   applyElevationProfile(samples, stationS, stationElev);
 }
 
+export interface ElevationEnrichResult {
+  ok: boolean;
+  originElevationMeters?: number;
+}
+
 /**
  * Fetch real-world elevation (DEM) along an OSM route using free, API-key-free services:
  * 1) Open-Meteo Elevation API (single batch request for up to 80 points, CORS-enabled)
- * 2) GSI Japan Elevation API fallback (up to 16 key stations)
+ * 2) GSI Japan Elevation API fallback (up to 14 key stations)
  */
 export async function enrichRouteWithRealElevation(
   samples: RouteSample[],
   onProgress?: (msg: string) => void,
-): Promise<boolean> {
-  if (samples.length < 2) return false;
+): Promise<ElevationEnrichResult> {
+  if (samples.length < 2) return { ok: false };
 
   const maxStations = Math.min(80, Math.max(12, Math.ceil(samples.length / 8)));
   const indices: number[] = [];
@@ -137,8 +144,8 @@ export async function enrichRouteWithRealElevation(
         const clean = data.elevation.map((v, idx) =>
           Number.isFinite(v) ? v : data.elevation![Math.max(0, idx - 1)] ?? 0,
         );
-        applyElevationProfile(samples, stationS, clean);
-        return true;
+        const originElev = applyElevationProfile(samples, stationS, clean);
+        return { ok: true, originElevationMeters: originElev ?? undefined };
       }
     }
   } catch {
@@ -173,12 +180,12 @@ export async function enrichRouteWithRealElevation(
       }
     });
     if (validS.length >= 2) {
-      applyElevationProfile(samples, validS, validE);
-      return true;
+      const originElev = applyElevationProfile(samples, validS, validE);
+      return { ok: true, originElevationMeters: originElev ?? undefined };
     }
   } catch {
     // Leave flat if completely offline
   }
 
-  return false;
+  return { ok: false };
 }

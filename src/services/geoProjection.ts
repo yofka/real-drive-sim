@@ -27,6 +27,81 @@ export function localXZToGeo(x: number, z: number, origin: GeoPoint): GeoPoint {
   return { lat, lng };
 }
 
+const WGS84_A = 6378137.0;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2 - WGS84_F);
+
+/**
+ * Convert WGS84 geodetic (lat deg, lng deg, ellipsoidal height meters) to ECEF XYZ (meters).
+ */
+export function geodeticToEcef(
+  latDeg: number,
+  lngDeg: number,
+  ellipsoidalHeightM = 0,
+): { x: number; y: number; z: number } {
+  const lat = latDeg * DEG_TO_RAD;
+  const lng = lngDeg * DEG_TO_RAD;
+  const sinLat = Math.sin(lat);
+  const cosLat = Math.cos(lat);
+  const sinLng = Math.sin(lng);
+  const cosLng = Math.cos(lng);
+
+  const nu = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  return {
+    x: (nu + ellipsoidalHeightM) * cosLat * cosLng,
+    y: (nu + ellipsoidalHeightM) * cosLat * sinLng,
+    z: (nu * (1 - WGS84_E2) + ellipsoidalHeightM) * sinLat,
+  };
+}
+
+/**
+ * Compute column-major 4x4 rigid transform matrix elements (for THREE.Matrix4.fromArray)
+ * that map WGS84 ECEF coordinates (used by PLATEAU 3D Tiles) into real-drive-sim's
+ * right-handed local tangent frame at `origin`:
+ *   +X = East, +Y = Up, +Z = South (-Z = North)
+ * with `origin` at `originEllipsoidalHeightM` mapped to (0, 0, 0).
+ */
+export function computeEcefToLocalEusMatrixElements(
+  origin: GeoPoint,
+  originEllipsoidalHeightM: number,
+): number[] {
+  const phi = origin.lat * DEG_TO_RAD;
+  const lam = origin.lng * DEG_TO_RAD;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const sinLam = Math.sin(lam);
+  const cosLam = Math.cos(lam);
+
+  // Orthonormal right-handed basis rows (East, Up, South) in ECEF:
+  // eEast  = (-sinLam,           cosLam,           0)
+  // eUp    = ( cosPhi * cosLam,  cosPhi * sinLam,  sinPhi)
+  // eSouth = ( sinPhi * cosLam,  sinPhi * sinLam, -cosPhi)
+  const r00 = -sinLam;
+  const r01 = cosLam;
+  const r02 = 0;
+
+  const r10 = cosPhi * cosLam;
+  const r11 = cosPhi * sinLam;
+  const r12 = sinPhi;
+
+  const r20 = sinPhi * cosLam;
+  const r21 = sinPhi * sinLam;
+  const r22 = -cosPhi;
+
+  const p0 = geodeticToEcef(origin.lat, origin.lng, originEllipsoidalHeightM);
+  const tx = -(r00 * p0.x + r01 * p0.y + r02 * p0.z);
+  const ty = -(r10 * p0.x + r11 * p0.y + r12 * p0.z);
+  const tz = -(r20 * p0.x + r21 * p0.y + r22 * p0.z);
+
+  // Column-major order as expected by THREE.Matrix4.fromArray()
+  return [
+    r00, r10, r20, 0,
+    r01, r11, r21, 0,
+    r02, r12, r22, 0,
+    tx,  ty,  tz,  1,
+  ];
+}
+
 /**
  * Compute heading in radians where 0 = -Z (North), +PI/2 = +X (East).
  */

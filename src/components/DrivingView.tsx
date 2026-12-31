@@ -590,6 +590,68 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* PLATEAU 3D City Model & GSI Terrain Status / Attribution Pill */}
+        {(hud?.plateauStatus?.enabled || hud?.terrainStatus?.hasDem || hud?.terrainStatus?.hasOrtho) && (
+          <div
+            style={{
+              marginTop: 6,
+              padding: '5px 9px',
+              borderRadius: 10,
+              background: 'rgba(15, 23, 34, 0.78)',
+              border: '1px solid rgba(148, 163, 184, 0.24)',
+              color: '#e2e8f0',
+              fontSize: '0.68rem',
+              lineHeight: 1.35,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              backdropFilter: 'blur(6px)',
+            }}
+          >
+            {hud?.plateauStatus?.enabled && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>
+                  {hud.plateauStatus.state === 'active'
+                    ? `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル)`
+                    : hud.plateauStatus.state === 'loading'
+                      ? 'PLATEAU 3D読込中…'
+                      : 'OSM高精細フォールバック'}
+                </span>
+                {hud.plateauStatus.state === 'active' && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <button
+                      type="button"
+                      className="switch-btn"
+                      style={{ padding: '1px 5px', fontSize: '0.64rem' }}
+                      onClick={() => engineRef.current?.adjustPlateauHeightOffset(0.5)}
+                      title="PLATEAU建物の高さを +0.5m 調整"
+                    >
+                      ▲
+                    </button>
+                    <button
+                      type="button"
+                      className="switch-btn"
+                      style={{ padding: '1px 5px', fontSize: '0.64rem' }}
+                      onClick={() => engineRef.current?.adjustPlateauHeightOffset(-0.5)}
+                      title="PLATEAU建物の高さを -0.5m 調整"
+                    >
+                      ▼
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+            <div style={{ color: '#94a3b8', fontSize: '0.62rem' }}>
+              {[
+                hud?.plateauStatus?.state === 'active' ? '3D都市モデル: Project PLATEAU (国土交通省)' : null,
+                hud?.terrainStatus?.hasDem || hud?.terrainStatus?.hasOrtho ? '地形・空中写真: 国土地理院' : null,
+              ]
+                .filter(Boolean)
+                .join(' / ')}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Real-Time Violation / Warning / Praise Toasts (City Car Driving style) */}

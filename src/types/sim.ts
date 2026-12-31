@@ -111,6 +111,21 @@ export interface RouteFeature {
   crossRoadAngle?: number;
 }
 
+export type OsmRoofShape = 'flat' | 'gabled' | 'hipped' | 'pyramidal' | 'skillion' | 'dome';
+
+export type BuildingKind =
+  | 'house'
+  | 'apartment'
+  | 'office'
+  | 'shop'
+  | 'convenience'
+  | 'school'
+  | 'hospital'
+  | 'warehouse'
+  | 'temple'
+  | 'canopy'
+  | 'wall';
+
 export interface BuildingFootprint {
   id: string;
   x: number;
@@ -120,12 +135,78 @@ export interface BuildingFootprint {
   depth: number;
   height: number;
   rotation: number;
-  kind: 'house' | 'apartment' | 'shop' | 'convenience' | 'school' | 'wall';
+  kind: BuildingKind;
   colorSeed: number;
   /** Optional real OSM building outline offsets (meters relative to x, z) for extruded 3D footprints */
   polygon?: Array<{ x: number; z: number }>;
   /** Background 2nd/3rd-row block (uses lightweight single-box mesh for smooth FPS) */
   isBackground?: boolean;
+  /** True when derived from real OSM data (vs procedurally filled) */
+  isOsm?: boolean;
+  /** OSM Simple 3D Buildings roof & facade metadata */
+  roofShape?: OsmRoofShape;
+  roofHeight?: number;
+  roofColor?: string;
+  wallColor?: string;
+  wallMaterial?: string;
+  /** Base clearance above ground in meters (e.g. building:part setback or gas station canopy) */
+  minHeight?: number;
+}
+
+export type OsmStructureKind =
+  | 'bridge'
+  | 'footbridge'
+  | 'railway'
+  | 'railway_elevated'
+  | 'level_crossing'
+  | 'retaining_wall'
+  | 'wall'
+  | 'hedge'
+  | 'fence'
+  | 'power_tower'
+  | 'chimney'
+  | 'water_tower'
+  | 'torii';
+
+export interface OsmStructure {
+  id: string;
+  kind: OsmStructureKind;
+  /** Polyline vertices in local XZ meters (or single anchor point for point landmarks) */
+  points: Array<{ x: number; y?: number; z: number }>;
+  width?: number;
+  height?: number;
+  elevationOffset?: number;
+  heading?: number;
+}
+
+export type OsmLandAreaKind = 'water' | 'park' | 'forest' | 'pitch' | 'parking';
+
+export interface OsmLandArea {
+  id: string;
+  kind: OsmLandAreaKind;
+  x: number;
+  y?: number;
+  z: number;
+  polygon: Array<{ x: number; z: number }>;
+}
+
+export interface OsmTree {
+  x: number;
+  y?: number;
+  z: number;
+  height: number;
+  kind: 'broadleaf' | 'conifer';
+}
+
+export type PlateauFeatureType = 'bldg' | 'brid' | 'frn' | 'veg';
+
+export interface PlateauDatasetRef {
+  muniCode: string;
+  muniName?: string;
+  featureType: PlateauFeatureType;
+  tilesetUrl: string;
+  spec: string;
+  lod: 'maxlod2' | 'maxlod3' | 'lod1';
 }
 
 export interface RouteChapter {
@@ -142,6 +223,8 @@ export interface RouteData {
   name: string;
   source: 'osm' | 'preset_commute' | 'drill_narrow' | 'drill_pickup';
   origin: GeoPoint;
+  /** Real orthometric elevation (meters above sea level) at route origin for DEM & PLATEAU alignment */
+  originElevationMeters?: number;
   startLabel: string;
   endLabel: string;
   totalLengthMeters: number;
@@ -149,6 +232,10 @@ export interface RouteData {
   samples: RouteSample[];
   features: RouteFeature[];
   buildings: BuildingFootprint[];
+  osmStructures?: OsmStructure[];
+  osmLandAreas?: OsmLandArea[];
+  osmTrees?: OsmTree[];
+  plateauDatasets?: PlateauDatasetRef[];
   chapters: RouteChapter[];
 }
 
@@ -157,6 +244,24 @@ export type WeatherMode = 'clear' | 'cloudy' | 'rain';
 export type CoachingMode = 'assist' | 'exam';
 export type CameraViewMode = 'cockpit' | 'hood' | 'chase';
 export type GearPosition = 'P' | 'R' | 'N' | 'D';
+
+export type SceneryPreset = 'plateau_standard' | 'plateau_ultra' | 'osm_detailed' | 'lightweight';
+
+export interface ScenerySettings {
+  preset: SceneryPreset;
+  enablePlateauStructures: boolean; // brid (+ frn / veg in ultra)
+  plateauTexture: boolean;
+  plateauHeightOffset: number; // manual fine-tune in meters
+  enableDemTerrain: boolean; // GSI DEM 5m/10m 3D terrain + aerial photo drape
+}
+
+export const DEFAULT_SCENERY_SETTINGS: ScenerySettings = {
+  preset: 'plateau_standard',
+  enablePlateauStructures: true,
+  plateauTexture: true,
+  plateauHeightOffset: 0,
+  enableDemTerrain: true,
+};
 
 export type NaviDisplayMode = 'smartphone' | 'carnavi' | 'off';
 export type TtsEngineMode = 'browser' | 'irodori';
@@ -199,6 +304,7 @@ export interface SimulationConfig {
   naviVoiceEnabled?: boolean;
   naviHeadingUp?: boolean;
   ttsSettings?: TtsSettings;
+  scenery?: ScenerySettings;
   autoCameraLookOnSteer: boolean; // default false to prevent motion sickness
   segmentStartS: number;
   segmentEndS: number;
