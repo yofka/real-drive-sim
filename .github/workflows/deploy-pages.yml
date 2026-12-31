@@ -1,0 +1,70 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Deploy dist to gh-pages (preserving /free-run and .nojekyll)
+        run: |
+          set -euo pipefail
+          WORKTREE_DIR="$(mktemp -d)"
+
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages:refs/remotes/origin/gh-pages
+            git worktree add --detach "$WORKTREE_DIR" origin/gh-pages
+          else
+            git worktree add --orphan -b gh-pages-init "$WORKTREE_DIR"
+          fi
+
+          # Replace root build artifacts while preserving preview subdirectories (e.g. free-run/)
+          rm -rf "$WORKTREE_DIR/assets" \
+                 "$WORKTREE_DIR/index.html" \
+                 "$WORKTREE_DIR/favicon.svg" \
+                 "$WORKTREE_DIR/icons.svg"
+          cp -r dist/* "$WORKTREE_DIR/"
+          touch "$WORKTREE_DIR/.nojekyll"
+
+          git -C "$WORKTREE_DIR" config user.name "github-actions[bot]"
+          git -C "$WORKTREE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORKTREE_DIR" add -A
+
+          if git -C "$WORKTREE_DIR" diff --cached --quiet; then
+            echo "No changes to deploy."
+          else
+            SHORT_SHA="${GITHUB_SHA::7}"
+            git -C "$WORKTREE_DIR" commit -m "Deploy main (${SHORT_SHA})"
+            git -C "$WORKTREE_DIR" push origin HEAD:gh-pages
+          fi
+
+          git worktree remove --force "$WORKTREE_DIR"
