@@ -122,6 +122,10 @@ export interface BuildingFootprint {
   rotation: number;
   kind: 'house' | 'apartment' | 'shop' | 'convenience' | 'school' | 'wall';
   colorSeed: number;
+  /** Optional real OSM building outline offsets (meters relative to x, z) for extruded 3D footprints */
+  polygon?: Array<{ x: number; z: number }>;
+  /** Background 2nd/3rd-row block (uses lightweight single-box mesh for smooth FPS) */
+  isBackground?: boolean;
 }
 
 export interface RouteChapter {

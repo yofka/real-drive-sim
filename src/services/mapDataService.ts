@@ -17,7 +17,7 @@ import { generateJapaneseRoadsideBuildings } from './presetRoutes';
 import { enrichRouteWithRealElevation } from './elevationService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v4';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v5';
 
 export interface GeocodeResult {
   label: string;
@@ -281,25 +281,39 @@ export async function fetchRealOsmRoute(
   if (bboxSpan < 0.22) {
     onProgress?.('OpenStreetMap（Overpass）から信号・一時停止・横断歩道・沿道建物を取得中...');
     const query = `
-      [out:json][timeout:12];
+      [out:json][timeout:14];
       (
         node["highway"~"traffic_signals|stop|crossing"](${bbox});
         way["highway"~"primary|secondary|tertiary|residential|unclassified|trunk"](${bbox});
         way["amenity"="school"](${bbox});
         way["building"](${bbox});
       );
-      out center tags 450;
+      out geom tags 1200;
     `;
     try {
       const ovRes = await fetch('https://overpass-api.de/api/interpreter', {
         method: 'POST',
         body: `data=${encodeURIComponent(query)}`,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        signal: AbortSignal.timeout(13000),
+        signal: AbortSignal.timeout(15000),
       });
       if (ovRes.ok) {
         const ovData = (await ovRes.json()) as { elements?: OverpassElement[] };
-        overpassElements = ovData.elements ?? [];
+        overpassElements = (ovData.elements ?? []).map((el) => {
+          if (!el.center && el.geometry && el.geometry.length > 0) {
+            let sLat = 0;
+            let sLon = 0;
+            for (const g of el.geometry) {
+              sLat += g.lat;
+              sLon += g.lon;
+            }
+            return {
+              ...el,
+              center: { lat: sLat / el.geometry.length, lon: sLon / el.geometry.length },
+            };
+          }
+          return el;
+        });
       }
     } catch {
       onProgress?.('Overpassが混雑しているため、標準の日本道路構造で自動補完します...');
@@ -484,12 +498,11 @@ export async function fetchRealOsmRoute(
 
   features.sort((a, b) => a.s - b.s);
 
-  // 3. Extract real OSM building footprints near route
+  // 3. Extract real OSM building footprints (with real polygon outlines!) within 78m of route
   const osmBuildings: BuildingFootprint[] = [];
   for (const el of overpassElements) {
     if (!el.tags?.building || !el.center) continue;
     const loc = geoToLocalXZ({ lat: el.center.lat, lng: el.center.lon }, origin);
-    // Keep only buildings within 45m of route and outside road surface
     let nearestDist = Infinity;
     let nearestHeading = 0;
     let nearestWidth = 6;
@@ -503,10 +516,10 @@ export async function fetchRealOsmRoute(
         nearestY = samples[i].y ?? 0;
       }
     }
-    if (nearestDist > 42 || nearestDist < nearestWidth / 2 + 4.5) continue;
+    if (nearestDist > 78 || nearestDist < nearestWidth / 2 + 4.0) continue;
 
     const levels = el.tags['building:levels'] ? parseInt(el.tags['building:levels'], 10) : 2;
-    const height = Math.max(4.5, Math.min(28, (Number.isFinite(levels) ? levels : 2) * 3.1));
+    const height = Math.max(4.5, Math.min(34, (Number.isFinite(levels) ? levels : 2) * 3.1));
     const kind: BuildingFootprint['kind'] =
       el.tags.amenity === 'school' || el.tags.building === 'school'
         ? 'school'
@@ -518,17 +531,41 @@ export async function fetchRealOsmRoute(
               ? 'shop'
               : 'house';
 
+    let polygon: Array<{ x: number; z: number }> | undefined;
+    let width = kind === 'school' ? 10 : 7 + (el.id % 5);
+    let depth = kind === 'school' ? 18 : 9 + (el.id % 6);
+    if (el.geometry && el.geometry.length >= 3) {
+      const pts = el.geometry.slice(0, -1).map((g) => {
+        const p = geoToLocalXZ({ lat: g.lat, lng: g.lon }, origin);
+        return { x: p.x - loc.x, z: p.z - loc.z };
+      });
+      if (pts.length >= 3 && pts.length <= 40) {
+        polygon = pts;
+        let minPx = Infinity, maxPx = -Infinity, minPz = Infinity, maxPz = -Infinity;
+        for (const p of pts) {
+          if (p.x < minPx) minPx = p.x;
+          if (p.x > maxPx) maxPx = p.x;
+          if (p.z < minPz) minPz = p.z;
+          if (p.z > maxPz) maxPz = p.z;
+        }
+        width = Math.max(3, Math.min(48, maxPx - minPx));
+        depth = Math.max(3, Math.min(48, maxPz - minPz));
+      }
+    }
+
     osmBuildings.push({
       id: `osm_b_${el.id}`,
       x: loc.x,
       y: nearestY,
       z: loc.z,
-      width: kind === 'school' ? 10 : 7 + (el.id % 5),
-      depth: kind === 'school' ? 18 : 9 + (el.id % 6),
+      width,
+      depth,
       height,
-      rotation: -nearestHeading,
+      rotation: polygon ? 0 : -nearestHeading,
       kind,
       colorSeed: (el.id % 100) / 100,
+      polygon,
+      isBackground: nearestDist > 34,
     });
   }
 

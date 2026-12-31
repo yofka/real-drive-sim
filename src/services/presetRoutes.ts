@@ -91,7 +91,7 @@ export function generateJapaneseRoadsideBuildings(
   const result: BuildingFootprint[] = existing.filter((b) =>
     isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, samples),
   );
-  const spacing = 18;
+  const spacing = 11.5;
   let lastS = -spacing;
 
   for (const sample of samples) {
@@ -100,12 +100,12 @@ export function generateJapaneseRoadsideBuildings(
 
     const { rx, rz } = rightFromHeading(sample.heading);
     for (const side of [-1, 1] as const) {
-      if (rand() < 0.16) continue; // occasional gap/parking lot
+      if (rand() < 0.07) continue; // occasional gap/parking lot
       const halfRoad = sample.roadWidth / 2 + (sample.hasSidewalk ? 2.2 : 0.95);
       // Note: with rotation.y = -sample.heading, `width` (local X) is perpendicular to the road
       // and `depth` (local Z) runs parallel along the road!
       let width = 6 + rand() * 4.5;
-      let depth = 7.5 + rand() * 5;
+      let depth = 7.5 + rand() * 4.5;
       let height = 6 + rand() * 3.5;
       let kind: BuildingFootprint['kind'] = 'house';
 
@@ -115,7 +115,7 @@ export function generateJapaneseRoadsideBuildings(
           width = 10;
           depth = 18;
           height = 12.5;
-        } else if (rand() < 0.3) {
+        } else if (rand() < 0.25) {
           kind = 'wall';
           width = 0.45; // thin perpendicular to road
           depth = 9.5;  // runs parallel along road edge
@@ -133,27 +133,27 @@ export function generateJapaneseRoadsideBuildings(
         } else {
           kind = rand() < 0.55 ? 'shop' : 'apartment';
           width = 7 + rand() * 4;
-          depth = 9 + rand() * 5;
+          depth = 8.5 + rand() * 4.5;
           height = kind === 'apartment' ? 11 + rand() * 7 : 6.5 + rand() * 4;
         }
       } else if (sample.category === 'arterial') {
         kind = rand() < 0.5 ? 'apartment' : 'shop';
         width = 8 + rand() * 5;
-        depth = 11 + rand() * 7;
+        depth = 10 + rand() * 6;
         height = kind === 'apartment' ? 14 + rand() * 12 : 7 + rand() * 5;
       } else if (sample.category === 'residential' || sample.category === 'drill') {
-        if (rand() < 0.24) {
+        if (rand() < 0.2) {
           kind = 'wall';
           width = 0.42; // thin perpendicular to road
           depth = 8.5;  // runs parallel along road edge
           height = 1.55;
         } else {
-          kind = rand() < 0.8 ? 'house' : 'apartment';
+          kind = rand() < 0.75 ? 'house' : 'apartment';
           height = kind === 'house' ? 6.0 + rand() * 2.6 : 10 + rand() * 4;
         }
       }
 
-      const margin = kind === 'wall' ? 0.65 : 1.15 + rand() * 2.0;
+      const margin = kind === 'wall' ? 0.65 : 1.05 + rand() * 1.8;
       const offset = halfRoad + width / 2 + margin;
       const bx = sample.x + rx * side * offset;
       const bz = sample.z + rz * side * offset;
@@ -167,10 +167,10 @@ export function generateJapaneseRoadsideBuildings(
       // Skip if too close to any existing building
       let tooClose = false;
       const rNew = Math.hypot(width / 2, depth / 2);
-      for (let i = Math.max(0, result.length - 40); i < result.length; i++) {
+      for (let i = Math.max(0, result.length - 60); i < result.length; i++) {
         const b = result[i];
         const dist = Math.hypot(b.x - bx, b.z - bz);
-        if (dist < (Math.hypot(b.width / 2, b.depth / 2) + rNew) * 0.72) {
+        if (dist < (Math.hypot(b.width / 2, b.depth / 2) + rNew) * 0.68) {
           tooClose = true;
           break;
         }
@@ -189,6 +189,66 @@ export function generateJapaneseRoadsideBuildings(
         kind,
         colorSeed: rand(),
       });
+    }
+  }
+
+  // 2nd & 3rd-row background buildings to give realistic urban depth
+  const bgSpacing = 17;
+  let lastBgS = -bgSpacing;
+  for (const sample of samples) {
+    if (sample.s - lastBgS < bgSpacing) continue;
+    lastBgS = sample.s;
+
+    const { rx, rz } = rightFromHeading(sample.heading);
+    const halfRoad = sample.roadWidth / 2 + (sample.hasSidewalk ? 2.2 : 0.95);
+    const rotation = -sample.heading;
+
+    for (const side of [-1, 1] as const) {
+      for (const row of [2, 3] as const) {
+        if (rand() < (row === 2 ? 0.18 : 0.34)) continue;
+        const width = 8 + rand() * 8;
+        const depth = 9 + rand() * 10;
+        const isTall =
+          sample.category === 'arterial' ||
+          sample.category === 'shopping' ||
+          rand() < (row === 3 ? 0.38 : 0.24);
+        const kind: BuildingFootprint['kind'] = isTall ? 'apartment' : 'house';
+        const height = isTall ? 11 + rand() * 16 : 6.2 + rand() * 4.0;
+        const baseBack = row === 2 ? 23 + rand() * 9 : 43 + rand() * 14;
+        const offset = halfRoad + baseBack;
+        const bx = sample.x + rx * side * offset;
+        const bz = sample.z + rz * side * offset;
+
+        if (!isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples)) {
+          continue;
+        }
+
+        let tooClose = false;
+        const rNew = Math.hypot(width / 2, depth / 2);
+        for (let i = Math.max(0, result.length - 90); i < result.length; i++) {
+          const b = result[i];
+          const dist = Math.hypot(b.x - bx, b.z - bz);
+          if (dist < (Math.hypot(b.width / 2, b.depth / 2) + rNew) * 0.65) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        result.push({
+          id: `proc_bg_${Math.round(sample.s)}_${side}_r${row}`,
+          x: bx,
+          y: sample.y ?? 0,
+          z: bz,
+          width,
+          depth,
+          height,
+          rotation,
+          kind,
+          colorSeed: rand(),
+          isBackground: true,
+        });
+      }
     }
   }
 

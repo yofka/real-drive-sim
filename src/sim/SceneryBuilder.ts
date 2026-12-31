@@ -378,8 +378,13 @@ export class SceneryBuilder {
     }
 
     const materialCache = new Map<string, THREE.MeshStandardMaterial>();
+    const extrudeMatCache = new Map<string, THREE.MeshStandardMaterial>();
     const roofMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
     const foundationMat = new THREE.MeshStandardMaterial({ color: 0x8b949e, roughness: 0.92 });
+    const bgRoofTint = [0x64748b, 0x71717a, 0x78716c, 0x52606d];
+    const bgPolyMats = bgRoofTint.map(
+      (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.9 }),
+    );
 
     const getFacadeMat = (b: BuildingFootprint) => {
       const bucket = Math.floor(b.colorSeed * 4);
@@ -394,9 +399,34 @@ export class SceneryBuilder {
       return mat;
     };
 
-    for (const b of route.buildings) {
-      if (b.x < minX - 70 || b.x > maxX + 70 || b.z < minZ - 70 || b.z > maxZ + 70) continue;
-      const baseY = b.y ?? 0;
+    const getExtrudeMat = (b: BuildingFootprint) => {
+      const bucket = Math.floor(b.colorSeed * 4);
+      const key = `ext_${b.kind}_${bucket}`;
+      let mat = extrudeMatCache.get(key);
+      if (!mat) {
+        const tex = createFacadeTexture(b.kind, b.colorSeed);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(0.11, 0.11);
+        mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.88 });
+        extrudeMatCache.set(key, mat);
+      }
+      return mat;
+    };
+
+    const addBoxBuilding = (b: BuildingFootprint, baseY: number) => {
+      if (b.isBackground) {
+        const h = b.height + 3.0;
+        const body = new THREE.Mesh(
+          new THREE.BoxGeometry(b.width, h, b.depth),
+          getFacadeMat(b),
+        );
+        body.position.set(b.x, baseY + (b.height - 3.0) / 2, b.z);
+        body.rotation.y = b.rotation;
+        this.group.add(body);
+        return;
+      }
 
       // Concrete hillside retaining foundation so buildings sit firmly on Yokohama slopes!
       const foundation = new THREE.Mesh(
@@ -424,6 +454,42 @@ export class SceneryBuilder {
         roof.rotation.y = b.rotation + Math.PI / 4;
         this.group.add(roof);
       }
+    };
+
+    for (const b of route.buildings) {
+      if (b.x < minX - 95 || b.x > maxX + 95 || b.z < minZ - 95 || b.z > maxZ + 95) continue;
+      const baseY = b.y ?? 0;
+
+      if (b.polygon && b.polygon.length >= 3) {
+        try {
+          const shape = new THREE.Shape();
+          shape.moveTo(b.polygon[0].x, -b.polygon[0].z);
+          for (let i = 1; i < b.polygon.length; i++) {
+            shape.lineTo(b.polygon[i].x, -b.polygon[i].z);
+          }
+          shape.closePath();
+
+          // Rotate -90 deg around X so (p.x, -p.z, t) -> (p.x, t, p.z) with upward +Y extrusion
+          const geo = new THREE.ExtrudeGeometry(shape, {
+            depth: b.height + 3.0,
+            bevelEnabled: false,
+          });
+          geo.rotateX(-Math.PI / 2);
+
+          const mat = b.isBackground
+            ? bgPolyMats[Math.floor(b.colorSeed * bgPolyMats.length)]
+            : getExtrudeMat(b);
+
+          const mesh = new THREE.Mesh(geo, mat);
+          mesh.position.set(b.x, baseY - 3.0, b.z);
+          this.group.add(mesh);
+          continue;
+        } catch {
+          // Fallback to box geometry if an OSM polygon is degenerate
+        }
+      }
+
+      addBoxBuilding(b, baseY);
     }
   }
 
