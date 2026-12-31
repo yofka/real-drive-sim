@@ -1,4 +1,5 @@
 import type { RouteData, RouteFeature } from '../types/sim';
+import type { SpeechService } from './SpeechService';
 
 export type NavDirection = 'straight' | 'left' | 'right' | 'arrive';
 
@@ -35,6 +36,7 @@ export class CarNavVoice {
   private announced = new Set<string>();
   private lastVoicePrompt = '';
   private onPrompt?: (text: string) => void;
+  private speech?: SpeechService;
 
   constructor(
     route: RouteData,
@@ -42,10 +44,12 @@ export class CarNavVoice {
     segmentEndS: number,
     enabled: boolean,
     onPrompt?: (text: string) => void,
+    speech?: SpeechService,
   ) {
     this.segmentEndS = segmentEndS;
     this.enabled = enabled;
     this.onPrompt = onPrompt;
+    this.speech = speech;
     this.maneuvers = this.extractManeuvers(route, segmentStartS, segmentEndS);
   }
 
@@ -105,6 +109,9 @@ export class CarNavVoice {
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    if (!enabled && this.speech) {
+      this.speech.stopRole('navi');
+    }
   }
 
   public announceStart(): void {
@@ -123,7 +130,23 @@ export class CarNavVoice {
     this.lastVoicePrompt = text;
     this.onPrompt?.(text);
 
-    if (!this.enabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (!this.enabled) {
+      return;
+    }
+
+    if (this.speech) {
+      this.speech.speak({
+        text,
+        role: 'navi',
+        rate: 1.04,
+        pitch: 1.12,
+        volume: 0.95,
+        force: false,
+      });
+      return;
+    }
+
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       return;
     }
 

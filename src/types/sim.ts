@@ -155,6 +155,30 @@ export type CameraViewMode = 'cockpit' | 'hood' | 'chase';
 export type GearPosition = 'P' | 'R' | 'N' | 'D';
 
 export type NaviDisplayMode = 'smartphone' | 'carnavi' | 'off';
+export type TtsEngineMode = 'browser' | 'irodori';
+export type IrodoriTransport = 'ws' | 'rest';
+
+export interface TtsSettings {
+  engine: TtsEngineMode;
+  irodoriUrl: string;
+  irodoriToken: string;
+  irodoriTransport: IrodoriTransport;
+  instructorVoice: string;
+  naviVoice: string;
+  instructorStyleEnabled: boolean;
+  fallbackToBrowser: boolean;
+}
+
+export const DEFAULT_TTS_SETTINGS: TtsSettings = {
+  engine: 'browser',
+  irodoriUrl: 'http://127.0.0.1:18889',
+  irodoriToken: '',
+  irodoriTransport: 'ws',
+  instructorVoice: '',
+  naviVoice: '',
+  instructorStyleEnabled: true,
+  fallbackToBrowser: true,
+};
 
 export interface SimulationConfig {
   vehicleClass: VehicleClassId;
@@ -170,6 +194,7 @@ export interface SimulationConfig {
   naviDisplayMode?: NaviDisplayMode;
   naviVoiceEnabled?: boolean;
   naviHeadingUp?: boolean;
+  ttsSettings?: TtsSettings;
   autoCameraLookOnSteer: boolean; // default false to prevent motion sickness
   segmentStartS: number;
   segmentEndS: number;

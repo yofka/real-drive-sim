@@ -8,6 +8,7 @@ import type {
 } from './types/sim';
 import { buildPresetCommuteRoute } from './services/presetRoutes';
 import { loadWheelCalibration } from './sim/InputManager';
+import { loadTtsSettings, saveTtsSettings } from './sim/SpeechService';
 import { DebriefReport } from './components/DebriefReport';
 import { DrivingView } from './components/DrivingView';
 import { RouteSetupView } from './components/RouteSetupView';
@@ -34,6 +35,7 @@ export const App: React.FC = () => {
       naviDisplayMode: 'carnavi',
       naviVoiceEnabled: true,
       naviHeadingUp: true,
+      ttsSettings: loadTtsSettings(),
       autoCameraLookOnSteer: false,
       segmentStartS: firstChapter?.startS ?? 0,
       segmentEndS: firstChapter?.endS ?? initialRoute.totalLengthMeters,
@@ -47,6 +49,12 @@ export const App: React.FC = () => {
   const [wheelModalOpen, setWheelModalOpen] = useState(false);
   const [connectedWheelName, setConnectedWheelName] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<DriveSessionSummary | null>(null);
+
+  useEffect(() => {
+    if (config.ttsSettings) {
+      saveTtsSettings(config.ttsSettings);
+    }
+  }, [config.ttsSettings]);
 
   // Monitor gamepad / steering wheel connection status for top nav badge
   useEffect(() => {

@@ -15,6 +15,7 @@ import { sampleRouteAtS } from '../services/geoProjection';
 import { AIInstructor, type CoachMessage } from './AIInstructor';
 import { createAgentVisual, type AgentVisual } from './AgentMeshFactory';
 import { CarNavVoice, type CarNavGuidance } from './CarNavVoice';
+import { SpeechService, loadTtsSettings } from './SpeechService';
 import { SoundEffects } from './SoundEffects';
 import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
 import { InputManager, type InputAction } from './InputManager';
@@ -94,6 +95,7 @@ export class SimEngine {
   private traffic: TrafficSimulation;
   private recorder: ReplayRecorder;
   private rules: RuleEngine;
+  private speechService: SpeechService;
   private instructor: AIInstructor;
   private carNav: CarNavVoice;
   private soundEffects = new SoundEffects();
@@ -169,17 +171,21 @@ export class SimEngine {
 
     this.traffic = new TrafficSimulation(route, config);
     this.recorder = new ReplayRecorder();
+    this.speechService = new SpeechService(config.ttsSettings ?? loadTtsSettings());
     this.instructor = new AIInstructor(
       config.coachingMode,
       config.voiceCoachEnabled,
       config.voiceRate,
       callbacks.onCoachMessage,
+      this.speechService,
     );
     this.carNav = new CarNavVoice(
       route,
       config.segmentStartS,
       config.segmentEndS,
       config.naviVoiceEnabled ?? true,
+      undefined,
+      this.speechService,
     );
     this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
 
@@ -543,6 +549,7 @@ export class SimEngine {
     this.resizeObserver.disconnect();
     this.inputManager.detach();
     this.instructor.stop();
+    this.speechService.dispose();
     this.soundEffects.dispose();
     this.cockpit.dispose();
     this.renderer.dispose();
