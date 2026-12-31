@@ -60,8 +60,10 @@ export class PlateauTilesManager {
   private webglRenderer: THREE.WebGLRenderer | null = null;
   private initialized = false;
   private buildingsVisibleNotified = false;
+  private hasNearbyBuildingTile = false;
   private autoHeightCorrection = 0;
-  private autoCalibrated = false;
+  private bestCalibrationDistSq = Infinity;
+  private calibrationAttempts = 0;
   private manualHeightOffset: number;
   private state: PlateauStatusSnapshot['state'] = 'idle';
   private muniCodes: string[] = [];
@@ -105,7 +107,7 @@ export class PlateauTilesManager {
   }
 
   public setManualHeightOffset(offsetMeters: number): void {
-    this.manualHeightOffset = Math.max(-30, Math.min(30, Math.round(offsetMeters * 2) / 2));
+    this.manualHeightOffset = Math.max(-50, Math.min(50, Math.round(offsetMeters * 2) / 2));
     this.updateTransformMatrix();
   }
 
@@ -137,7 +139,7 @@ export class PlateauTilesManager {
 
     if (bldgVisible > 0) {
       this.state = 'active';
-      if (!this.buildingsVisibleNotified) {
+      if (this.hasNearbyBuildingTile && !this.buildingsVisibleNotified) {
         this.buildingsVisibleNotified = true;
         this.onBuildingsVisibleChange?.(true);
       }
@@ -241,9 +243,12 @@ export class PlateauTilesManager {
       tr.addEventListener('load-model', ({ scene: modelScene }) => {
         if (this.disposed) return;
         this.styleLoadedTile(modelScene, isDetailOnly);
-        if (ref.featureType === 'bldg' && !this.autoCalibrated) {
-          this.tryAutoCalibrateHeight(modelScene);
-        }
+      });
+
+      // Calibrate height once a building tile is actually parented into transformGroup & visible in world space!
+      tr.addEventListener('tile-visibility-change', ({ scene: modelScene, visible }) => {
+        if (this.disposed || !visible || ref.featureType !== 'bldg' || !modelScene) return;
+        this.inspectVisibleBuildingTile(modelScene);
       });
 
       tr.addEventListener('load-error', () => {
@@ -296,59 +301,95 @@ export class PlateauTilesManager {
   }
 
   /**
-   * Compare the ground contact height of the first nearby PLATEAU building tile against the
-   * nearest road sample Y. Corrects small residual geoid/DEM datum offsets (0.4m..8.0m) once.
+   * Inspect a visible PLATEAU building tile in local EUS world space:
+   * 1) Confirm it is near the route corridor before hiding OSM fallback buildings.
+   * 2) Compare per-mesh ground contact heights against nearest road samples and apply
+   *    auto-calibration (handles datum/geoid/DEM drift up to +/-65 m).
    */
-  private tryAutoCalibrateHeight(modelScene: THREE.Object3D): void {
-    if (this.autoCalibrated || this.route.samples.length === 0) return;
+  private inspectVisibleBuildingTile(modelScene: THREE.Object3D): void {
+    if (this.route.samples.length === 0) return;
 
+    this.group.updateMatrixWorld(true);
     this.transformGroup.updateMatrixWorld(true);
     modelScene.updateMatrixWorld(true);
 
     const worldBox = new THREE.Box3().setFromObject(modelScene);
     if (worldBox.isEmpty()) return;
 
-    const center = new THREE.Vector3();
-    worldBox.getCenter(center);
+    const tileCenter = new THREE.Vector3();
+    worldBox.getCenter(tileCenter);
 
-    // Only calibrate against tiles reasonably close to the route corridor
-    let bestDistSq = Infinity;
-    let nearestSampleY = 0;
+    let tileBestDistSq = Infinity;
     for (let i = 0; i < this.route.samples.length; i += 3) {
       const s = this.route.samples[i];
-      const dx = center.x - s.x;
-      const dz = center.z - s.z;
+      const dx = tileCenter.x - s.x;
+      const dz = tileCenter.z - s.z;
       const dSq = dx * dx + dz * dz;
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
-        nearestSampleY = s.y ?? 0;
-      }
+      if (dSq < tileBestDistSq) tileBestDistSq = dSq;
     }
-    if (bestDistSq > 140 * 140) return;
 
-    // Sample lowest 15th percentile of mesh bounding-box bottoms in this tile
-    const bottoms: number[] = [];
-    const tmpBox = new THREE.Box3();
+    // Mark nearby buildings active only if the tile overlaps within 240m of the route
+    if (tileBestDistSq <= 240 * 240) {
+      this.hasNearbyBuildingTile = true;
+    }
+
+    // Refine vertical calibration up to 3 times using the closest building tiles to the route
+    if (this.calibrationAttempts >= 3 && tileBestDistSq >= this.bestCalibrationDistSq) return;
+    if (tileBestDistSq > 220 * 220) return;
+
+    // Bin vertex bottoms into 8m XZ cells within 55m of the road so even a single batched
+    // b3dm mesh spanning a 250m hillside compares each building's base against its adjacent road!
+    const cellBottoms = new Map<string, { minY: number; roadY: number }>();
+    const vPos = new THREE.Vector3();
+
     modelScene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj.geometry) {
-        if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
-        if (obj.geometry.boundingBox) {
-          tmpBox.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
-          if (Number.isFinite(tmpBox.min.y)) {
-            bottoms.push(tmpBox.min.y);
+      if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+      const posAttr = obj.geometry.getAttribute('position');
+      if (!posAttr || posAttr.count < 3) return;
+      const stride = Math.max(1, Math.floor(posAttr.count / 900));
+
+      for (let vi = 0; vi < posAttr.count; vi += stride) {
+        vPos.fromBufferAttribute(posAttr, vi).applyMatrix4(obj.matrixWorld);
+        if (!Number.isFinite(vPos.y)) continue;
+
+        let nearDistSq = Infinity;
+        let nearY = 0;
+        for (let si = 0; si < this.route.samples.length; si += 2) {
+          const s = this.route.samples[si];
+          const dx = vPos.x - s.x;
+          const dz = vPos.z - s.z;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < nearDistSq) {
+            nearDistSq = dSq;
+            nearY = s.y ?? 0;
           }
+        }
+        if (nearDistSq > 55 * 55) continue;
+
+        const key = `${Math.floor(vPos.x / 8)},${Math.floor(vPos.z / 8)}`;
+        const prev = cellBottoms.get(key);
+        if (!prev || vPos.y < prev.minY) {
+          cellBottoms.set(key, { minY: vPos.y, roadY: nearY });
         }
       }
     });
-    if (bottoms.length === 0) return;
-    bottoms.sort((a, b) => a - b);
-    const tileGroundY = bottoms[Math.floor(bottoms.length * 0.25)];
-    const delta = nearestSampleY - tileGroundY;
 
-    this.autoCalibrated = true;
-    // Apply correction only if difference is meaningful yet within plausible geoid/DEM datum drift
-    if (Math.abs(delta) >= 0.45 && Math.abs(delta) <= 10.0) {
-      this.autoHeightCorrection = delta;
+    if (cellBottoms.size === 0) return;
+    const deltas: number[] = [];
+    for (const c of cellBottoms.values()) {
+      deltas.push(c.roadY - c.minY);
+    }
+    deltas.sort((a, b) => a - b);
+    // Use median delta across roadside building bases
+    const medianDelta = deltas[Math.floor(deltas.length * 0.5)];
+
+    this.calibrationAttempts++;
+    if (tileBestDistSq < this.bestCalibrationDistSq) {
+      this.bestCalibrationDistSq = tileBestDistSq;
+    }
+
+    if (Math.abs(medianDelta) >= 0.45 && Math.abs(medianDelta) <= 65.0) {
+      this.autoHeightCorrection += medianDelta;
       this.updateTransformMatrix();
     }
   }

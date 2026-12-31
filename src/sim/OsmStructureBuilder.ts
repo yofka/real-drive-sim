@@ -462,11 +462,12 @@ export function buildOsmStructuresAndLandGroup(
   const visibleTrees: OsmTree[] = [];
   for (const t of autoTrees) {
     if (!inBounds(t.x, t.z)) continue;
-    // Never place a tree inside the drivable road width
+    // Never place a tree inside the drivable road or sidewalk (keep crown clear of lane)
     let clear = true;
     for (let i = 0; i < activeSamples.length; i += 2) {
       const s = activeSamples[i];
-      if (Math.hypot(s.x - t.x, s.z - t.z) < s.roadWidth * 0.5 + 1.2) {
+      const clearance = s.roadWidth * 0.5 + (s.hasSidewalk ? 3.5 : 2.3);
+      if (Math.hypot(s.x - t.x, s.z - t.z) < clearance) {
         clear = false;
         break;
       }

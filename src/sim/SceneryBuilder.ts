@@ -2,12 +2,13 @@ import * as THREE from 'three';
 import {
   DEFAULT_SCENERY_SETTINGS,
   type RouteData,
+  type RouteFeature,
   type RouteSample,
   type ScenerySettings,
   type TimeOfDay,
   type WeatherMode,
 } from '../types/sim';
-import { localXZToGeo } from '../services/geoProjection';
+import { localXZToGeo, rightFromHeading } from '../services/geoProjection';
 import {
   fetchGsiDemSampler,
   fetchGsiOrthoComposite,
@@ -19,6 +20,128 @@ import { buildOsmStructuresAndLandGroup } from './OsmStructureBuilder';
 export interface TerrainStatusSnapshot {
   hasDem: boolean;
   hasOrtho: boolean;
+}
+
+interface RoadSegment2D {
+  ax: number;
+  az: number;
+  ay: number;
+  bx: number;
+  bz: number;
+  by: number;
+  halfW: number;
+  hasSidewalk: boolean;
+  sampleIdx: number;
+}
+
+interface NearestRoadInfo {
+  dist: number;
+  roadY: number;
+  minLockedY: number;
+  halfW: number;
+  hasSidewalk: boolean;
+  sampleIdx: number;
+  inCorridor: boolean;
+}
+
+/**
+ * Pure helper exported for unit testing: compute exact distance & elevation relationship
+ * from a terrain vertex (vx, vz) to all nearby road segments (and optional intersection
+ * cross-street arms) using a cell-diagonal-aware lock radius so NO terrain triangle can
+ * ever span across the road surface above the asphalt.
+ */
+export function evaluateTerrainVertexRoadLock(
+  vx: number,
+  vz: number,
+  segments: readonly RoadSegment2D[],
+  cellDiag: number,
+): NearestRoadInfo {
+  let bestDistSq = Infinity;
+  let bestRoadY = 0;
+  let bestHalfW = 3.5;
+  let bestHasSidewalk = false;
+  let bestSampleIdx = 0;
+  let minLockedY = Infinity;
+  let inCorridor = false;
+
+  const extraMargin = Math.max(4.5, cellDiag * 0.9);
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const abx = seg.bx - seg.ax;
+    const abz = seg.bz - seg.az;
+    const lenSq = abx * abx + abz * abz;
+    const t =
+      lenSq > 1e-6
+        ? Math.max(0, Math.min(1, ((vx - seg.ax) * abx + (vz - seg.az) * abz) / lenSq))
+        : 0;
+    const px = seg.ax + abx * t;
+    const pz = seg.az + abz * t;
+    const dx = vx - px;
+    const dz = vz - pz;
+    const dSq = dx * dx + dz * dz;
+    const py = seg.ay + (seg.by - seg.ay) * t;
+
+    const lockR = seg.halfW + (seg.hasSidewalk ? 2.4 : 1.1) + extraMargin;
+    if (dSq <= lockR * lockR) {
+      inCorridor = true;
+      if (py < minLockedY) minLockedY = py;
+    }
+
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestRoadY = py;
+      bestHalfW = seg.halfW;
+      bestHasSidewalk = seg.hasSidewalk;
+      bestSampleIdx = seg.sampleIdx;
+    }
+  }
+
+  return {
+    dist: Math.sqrt(bestDistSq),
+    roadY: bestRoadY,
+    minLockedY: inCorridor ? minLockedY : bestRoadY,
+    halfW: bestHalfW,
+    hasSidewalk: bestHasSidewalk,
+    sampleIdx: bestSampleIdx,
+    inCorridor,
+  };
+}
+
+/**
+ * Compute safe terrain vertex Y given road lock info and optional relative DEM relief
+ * (`demH - roadDemH`), guaranteeing the terrain stays strictly below road/sidewalk decks
+ * inside the corridor and transitions smoothly outward without bulging over the curb.
+ */
+export function computeSafeTerrainY(
+  lock: NearestRoadInfo,
+  cellDiag: number,
+  relativeDemRelief?: number | null,
+): number {
+  const ROAD_UNDER_CLEARANCE = 0.45;
+  if (lock.inCorridor) {
+    return lock.minLockedY - ROAD_UNDER_CLEARANCE;
+  }
+
+  const extraMargin = Math.max(4.5, cellDiag * 0.9);
+  const innerLock = lock.halfW + (lock.hasSidewalk ? 2.4 : 1.1) + extraMargin;
+  const distBeyond = Math.max(0, lock.dist - innerLock);
+  const outerBlend = Math.max(22, cellDiag * 1.6);
+
+  if (relativeDemRelief === undefined || relativeDemRelief === null || !Number.isFinite(relativeDemRelief)) {
+    return lock.roadY - ROAD_UNDER_CLEARANCE;
+  }
+
+  // Natural embankment rise cap (~22°) so steep LiDAR walls/buildings next to the road never overhang the curb
+  const maxRise = distBeyond * 0.4;
+  const maxDrop = distBeyond * 0.85 + 6.0;
+  const clampedRelief = Math.max(-maxDrop, Math.min(maxRise, relativeDemRelief));
+
+  const t = Math.max(0, Math.min(1, distBeyond / outerBlend));
+  const smoothT = t * t * (3 - 2 * t);
+  const baseY = lock.roadY - ROAD_UNDER_CLEARANCE;
+  const targetY = lock.roadY + clampedRelief - 0.15;
+  return baseY * (1 - smoothT) + targetY * smoothT;
 }
 
 export class SceneryBuilder {
@@ -47,9 +170,10 @@ export class SceneryBuilder {
     this.group.add(this.osmBuildingsGroup, this.osmStructuresGroup);
 
     const active = route.samples.filter((s) => s.s >= startS - 140 && s.s <= endS + 180);
+    const activeFeatures = route.features.filter((f) => f.s >= startS - 120 && f.s <= endS + 180);
     const lightweight = scenery.preset === 'lightweight';
 
-    this.buildTerrain(route, active, scenery);
+    this.buildTerrain(route, active, activeFeatures, scenery);
     this.buildBuildings(route, active, timeOfDay, lightweight);
 
     if (!lightweight) {
@@ -70,7 +194,7 @@ export class SceneryBuilder {
 
   /**
    * Toggle OSM / procedural roadside buildings visibility.
-   * PlateauTilesManager hides these automatically once PLATEAU 3D Tiles buildings load,
+   * PlateauTilesManager hides these automatically once nearby PLATEAU 3D Tiles buildings load,
    * preventing duplicate geometry & Z-fighting while guaranteeing instant fallback.
    */
   public setOsmBuildingsVisible(visible: boolean): void {
@@ -140,6 +264,7 @@ export class SceneryBuilder {
   private buildTerrain(
     route: RouteData,
     active: RouteSample[],
+    activeFeatures: RouteFeature[],
     scenery: ScenerySettings,
   ): void {
     if (active.length < 2) return;
@@ -159,7 +284,7 @@ export class SceneryBuilder {
     }
     if (!Number.isFinite(minY)) minY = 0;
 
-    const pad = 160;
+    const pad = 145;
     minX -= pad;
     maxX += pad;
     minZ -= pad;
@@ -167,64 +292,157 @@ export class SceneryBuilder {
 
     const spanX = Math.max(10, maxX - minX);
     const spanZ = Math.max(10, maxZ - minZ);
-    const cols = scenery.preset === 'lightweight' ? 64 : 104;
-    const rows = scenery.preset === 'lightweight' ? 64 : 104;
 
-    // Subsample route for fast road-distance & fallback IDW elevation lookup
-    const refPts: Array<{ x: number; z: number; y: number; halfW: number }> = [];
-    for (let i = 0; i < active.length; i += 2) {
-      const s = active[i];
-      refPts.push({ x: s.x, z: s.z, y: s.y ?? 0, halfW: s.roadWidth * 0.5 });
+    // Target ~8m cell resolution (capped at 210x210 = ~44k verts, 1 single draw call)
+    const maxCells = scenery.preset === 'lightweight' ? 72 : 210;
+    const minCells = scenery.preset === 'lightweight' ? 56 : 112;
+    const cols = Math.max(minCells, Math.min(maxCells, Math.ceil(spanX / 8)));
+    const rows = Math.max(minCells, Math.min(maxCells, Math.ceil(spanZ / 8)));
+    const cellDiag = Math.hypot(spanX / cols, spanZ / rows);
+
+    // Build exact road segments (main route + intersection cross-street arms)
+    const segments: RoadSegment2D[] = [];
+    for (let i = 0; i < active.length - 1; i++) {
+      const a = active[i];
+      const b = active[i + 1];
+      segments.push({
+        ax: a.x,
+        az: a.z,
+        ay: a.y ?? 0,
+        bx: b.x,
+        bz: b.z,
+        by: b.y ?? 0,
+        halfW: Math.max(a.roadWidth, b.roadWidth) * 0.5,
+        hasSidewalk: a.hasSidewalk || b.hasSidewalk,
+        sampleIdx: i,
+      });
     }
-    const lastSmp = active[active.length - 1];
-    refPts.push({ x: lastSmp.x, z: lastSmp.z, y: lastSmp.y ?? 0, halfW: lastSmp.roadWidth * 0.5 });
 
-    const sampleRoadFallback = (vx: number, vz: number) => {
+    // Also carve corridor clearance for 3D intersecting cross-roads built by RoadBuilder
+    for (const f of activeFeatures) {
+      if (
+        f.kind !== 'stop_sign' &&
+        f.kind !== 'traffic_signal' &&
+        f.kind !== 'turn_left' &&
+        f.kind !== 'turn_right'
+      ) {
+        continue;
+      }
+      let nearestIdx = 0;
+      let bestS = Infinity;
+      for (let i = 0; i < active.length; i++) {
+        const ds = Math.abs(active[i].s - f.s);
+        if (ds < bestS) {
+          bestS = ds;
+          nearestIdx = i;
+        }
+      }
+      const smp = active[nearestIdx];
+      const { rx, rz } = rightFromHeading(f.heading);
+      const crossHalfLen = 36;
+      const crossHalfW = Math.max(3.5, Math.min(6.0, smp.roadWidth * 0.45));
+      const fy = smp.y ?? 0;
+      segments.push({
+        ax: f.x - rx * crossHalfLen,
+        az: f.z - rz * crossHalfLen,
+        ay: fy,
+        bx: f.x + rx * crossHalfLen,
+        bz: f.z + rz * crossHalfLen,
+        by: fy,
+        halfW: crossHalfW,
+        hasSidewalk: true,
+        sampleIdx: nearestIdx,
+      });
+    }
+
+    // Spatial hash bucket for O(1) fast nearest-segment lookup across 44k terrain vertices
+    const bucketSize = 60;
+    const spatialBuckets = new Map<string, RoadSegment2D[]>();
+    const bKey = (bx: number, bz: number) => `${bx},${bz}`;
+    for (const seg of segments) {
+      const sMinX = Math.floor((Math.min(seg.ax, seg.bx) - 45) / bucketSize);
+      const sMaxX = Math.floor((Math.max(seg.ax, seg.bx) + 45) / bucketSize);
+      const sMinZ = Math.floor((Math.min(seg.az, seg.bz) - 45) / bucketSize);
+      const sMaxZ = Math.floor((Math.max(seg.az, seg.bz) + 45) / bucketSize);
+      for (let bz = sMinZ; bz <= sMaxZ; bz++) {
+        for (let bx = sMinX; bx <= sMaxX; bx++) {
+          const k = bKey(bx, bz);
+          let arr = spatialBuckets.get(k);
+          if (!arr) {
+            arr = [];
+            spatialBuckets.set(k, arr);
+          }
+          arr.push(seg);
+        }
+      }
+    }
+
+    // Coarse fallback stations for vertices far outside the 45m spatial bucket band
+    const farStations: Array<{ x: number; z: number; y: number; halfW: number; sampleIdx: number }> = [];
+    for (let i = 0; i < active.length; i += 4) {
+      const s = active[i];
+      farStations.push({ x: s.x, z: s.z, y: s.y ?? 0, halfW: s.roadWidth * 0.5, sampleIdx: i });
+    }
+    const lastActive = active[active.length - 1];
+    farStations.push({
+      x: lastActive.x,
+      z: lastActive.z,
+      y: lastActive.y ?? 0,
+      halfW: lastActive.roadWidth * 0.5,
+      sampleIdx: active.length - 1,
+    });
+
+    const queryRoadLock = (vx: number, vz: number): NearestRoadInfo => {
+      const bx = Math.floor(vx / bucketSize);
+      const bz = Math.floor(vz / bucketSize);
+      const localSegs = spatialBuckets.get(bKey(bx, bz));
+      if (localSegs && localSegs.length > 0) {
+        return evaluateTerrainVertexRoadLock(vx, vz, localSegs, cellDiag);
+      }
+      // Vertex is > 45m away from any road segment -> smooth IDW over coarse stations
       let d0 = Infinity;
       let d1 = Infinity;
       let d2 = Infinity;
-      let d3 = Infinity;
       let y0 = 0;
       let y1 = 0;
       let y2 = 0;
-      let y3 = 0;
       let hw0 = 3.5;
-      for (let k = 0; k < refPts.length; k++) {
-        const p = refPts[k];
+      let idx0 = 0;
+      for (let k = 0; k < farStations.length; k++) {
+        const p = farStations[k];
         const dx = vx - p.x;
         const dz = vz - p.z;
         const dSq = dx * dx + dz * dz;
         if (dSq < d0) {
-          d3 = d2; y3 = y2;
           d2 = d1; y2 = y1;
           d1 = d0; y1 = y0;
-          d0 = dSq; y0 = p.y; hw0 = p.halfW;
+          d0 = dSq; y0 = p.y; hw0 = p.halfW; idx0 = p.sampleIdx;
         } else if (dSq < d1) {
-          d3 = d2; y3 = y2;
           d2 = d1; y2 = y1;
           d1 = dSq; y1 = p.y;
         } else if (dSq < d2) {
-          d3 = d2; y3 = y2;
           d2 = dSq; y2 = p.y;
-        } else if (dSq < d3) {
-          d3 = dSq; y3 = p.y;
         }
       }
-      const dist = Math.sqrt(d0);
-      if (d0 < 36) return { y: y0 - 0.16, dist, roadY: y0, halfW: hw0 };
       const w0 = 1 / (d0 + 25);
       const w1 = d1 < Infinity ? 1 / (d1 + 25) : 0;
       const w2 = d2 < Infinity ? 1 / (d2 + 25) : 0;
-      const w3 = d3 < Infinity ? 1 / (d3 + 25) : 0;
-      const wSum = w0 + w1 + w2 + w3;
-      const y = (y0 * w0 + y1 * w1 + y2 * w2 + y3 * w3) / wSum - 0.22;
-      return { y, dist, roadY: y0, halfW: hw0 };
+      const blendedY = (y0 * w0 + y1 * w1 + y2 * w2) / (w0 + w1 + w2);
+      return {
+        dist: Math.sqrt(d0),
+        roadY: blendedY,
+        minLockedY: blendedY,
+        halfW: hw0,
+        hasSidewalk: false,
+        sampleIdx: idx0,
+        inCorridor: false,
+      };
     };
 
     const vertCount = (cols + 1) * (rows + 1);
     const pos = new Float32Array(vertCount * 3);
     const uvs = new Float32Array(vertCount * 2);
-    const roadLockData = new Float32Array(vertCount * 3); // [dist, roadY, halfW]
+    const lockInfos: NearestRoadInfo[] = new Array(vertCount);
     const idxArr: number[] = [];
 
     for (let rz = 0; rz <= rows; rz++) {
@@ -232,15 +450,13 @@ export class SceneryBuilder {
       for (let cx = 0; cx <= cols; cx++) {
         const vx = minX + (cx / cols) * spanX;
         const v = rz * (cols + 1) + cx;
-        const fb = sampleRoadFallback(vx, vz);
+        const lock = queryRoadLock(vx, vz);
+        lockInfos[v] = lock;
         pos[v * 3] = vx;
-        pos[v * 3 + 1] = fb.y;
+        pos[v * 3 + 1] = computeSafeTerrainY(lock, cellDiag, null);
         pos[v * 3 + 2] = vz;
         uvs[v * 2] = cx / cols;
         uvs[v * 2 + 1] = 1 - rz / rows;
-        roadLockData[v * 3] = fb.dist;
-        roadLockData[v * 3 + 1] = fb.roadY;
-        roadLockData[v * 3 + 2] = fb.halfW;
       }
     }
     for (let rz = 0; rz < rows; rz++) {
@@ -263,8 +479,8 @@ export class SceneryBuilder {
       color: 0x62735c,
       roughness: 0.96,
       polygonOffset: true,
-      polygonOffsetFactor: 2,
-      polygonOffsetUnits: 2,
+      polygonOffsetFactor: 4,
+      polygonOffsetUnits: 4,
     });
     this.terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
     this.group.add(this.terrainMesh);
@@ -278,8 +494,7 @@ export class SceneryBuilder {
     baseGround.position.set(mid.x, minY - 14.0, mid.z);
     this.group.add(baseGround);
 
-    // Asynchronously upgrade real OSM routes with 2D GSI DEM 5m/10m relief + draped aerial imagery
-    // Works seamlessly on steep Yokohama hills as well as flat coastal plains!
+    // Asynchronously upgrade real OSM routes with 2D GSI DEM 5m/10m relative relief + draped aerial imagery
     if (scenery.enableDemTerrain && scenery.preset !== 'lightweight' && route.source === 'osm') {
       const geoNW = localXZToGeo(minX, minZ, route.origin);
       const geoSE = localXZToGeo(maxX, maxZ, route.origin);
@@ -291,9 +506,11 @@ export class SceneryBuilder {
       };
       void this.upgradeTerrainWithGsiAsync(
         route,
+        active,
         terrainGeo,
         terrainMat,
-        roadLockData,
+        lockInfos,
+        cellDiag,
         vertCount,
         geoBounds,
       );
@@ -302,9 +519,11 @@ export class SceneryBuilder {
 
   private async upgradeTerrainWithGsiAsync(
     route: RouteData,
+    active: RouteSample[],
     terrainGeo: THREE.BufferGeometry,
     terrainMat: THREE.MeshStandardMaterial,
-    roadLockData: Float32Array,
+    lockInfos: NearestRoadInfo[],
+    cellDiag: number,
     vertCount: number,
     geoBounds: { minLat: number; maxLat: number; minLng: number; maxLng: number },
   ): Promise<void> {
@@ -320,38 +539,31 @@ export class SceneryBuilder {
     const posAttr = terrainGeo.getAttribute('position') as THREE.BufferAttribute;
     const uvAttr = terrainGeo.getAttribute('uv') as THREE.BufferAttribute;
 
-    // 1. Apply 2D GSI DEM 5m/10m elevation with smooth corridor lock along the driven road
+    // 1. Apply 2D GSI DEM as RELATIVE roadside relief (demH - nearestRoadDemH) so datum drift
+    //    between Open-Meteo road elevation and GSI 5m LiDAR can NEVER lift terrain over the road!
     if (demSampler) {
-      const originDem =
-        demSampler.sampleElevation(route.origin.lat, route.origin.lng) ??
-        route.originElevationMeters ??
-        0;
+      const sampleDemH = new Float64Array(active.length);
+      for (let i = 0; i < active.length; i++) {
+        const h = demSampler.sampleElevation(active[i].lat, active[i].lng);
+        sampleDemH[i] = h !== null ? h : Number.NaN;
+      }
+
       const arr = posAttr.array as Float32Array;
       for (let v = 0; v < vertCount; v++) {
-        const vx = arr[v * 3];
-        const vz = arr[v * 3 + 2];
-        const dist = roadLockData[v * 3];
-        const roadY = roadLockData[v * 3 + 1];
-        const halfW = roadLockData[v * 3 + 2];
-        const innerLock = halfW + 3.6;
-        const outerBlend = halfW + 17.0;
-
-        if (dist <= innerLock) {
-          arr[v * 3 + 1] = roadY - 0.14;
+        const lock = lockInfos[v];
+        if (lock.inCorridor) {
+          arr[v * 3 + 1] = computeSafeTerrainY(lock, cellDiag, null);
           continue;
         }
-        const geo = localXZToGeo(vx, vz, route.origin);
+        const roadDem = sampleDemH[lock.sampleIdx];
+        if (!Number.isFinite(roadDem)) continue;
+
+        const geo = localXZToGeo(arr[v * 3], arr[v * 3 + 2], route.origin);
         const demH = demSampler.sampleElevation(geo.lat, geo.lng);
         if (demH === null) continue;
-        const localDemY = demH - originDem;
 
-        if (dist < outerBlend) {
-          const t = (dist - innerLock) / (outerBlend - innerLock);
-          const smoothT = t * t * (3 - 2 * t);
-          arr[v * 3 + 1] = (roadY - 0.14) * (1 - smoothT) + localDemY * smoothT;
-        } else {
-          arr[v * 3 + 1] = localDemY;
-        }
+        const relativeRelief = demH - roadDem;
+        arr[v * 3 + 1] = computeSafeTerrainY(lock, cellDiag, relativeRelief);
       }
       posAttr.needsUpdate = true;
       terrainGeo.computeVertexNormals();

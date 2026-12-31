@@ -199,6 +199,54 @@ function buildRibbonGeometry(
   return geo;
 }
 
+function buildVerticalSkirtGeometry(
+  samples: RouteSample[],
+  offsetFn: (s: RouteSample) => number,
+  yTop: number,
+  yBottom: number,
+  facingOutwardSign: -1 | 1,
+): THREE.BufferGeometry {
+  const n = samples.length;
+  const positions = new Float32Array(n * 2 * 3);
+  const indices: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const smp = samples[i];
+    const { rx, rz } = rightFromHeading(smp.heading);
+    const off = offsetFn(smp);
+    const px = smp.x + rx * off;
+    const pz = smp.z + rz * off;
+    const baseY = smp.y ?? 0;
+    const vIdx = i * 2;
+
+    positions[vIdx * 3] = px;
+    positions[vIdx * 3 + 1] = baseY + yTop;
+    positions[vIdx * 3 + 2] = pz;
+
+    positions[(vIdx + 1) * 3] = px;
+    positions[(vIdx + 1) * 3 + 1] = baseY + yBottom;
+    positions[(vIdx + 1) * 3 + 2] = pz;
+
+    if (i < n - 1) {
+      const a = vIdx;
+      const b = vIdx + 1;
+      const c = vIdx + 2;
+      const d = vIdx + 3;
+      if (facingOutwardSign > 0) {
+        indices.push(a, c, b, b, c, d);
+      } else {
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 export class RoadBuilder {
   public group = new THREE.Group();
   public signals: SignalMeshHandle[] = [];
@@ -254,6 +302,28 @@ export class RoadBuilder {
     );
     this.group.add(new THREE.Mesh(leftSwGeo, sidewalkMat));
     this.group.add(new THREE.Mesh(rightSwGeo, sidewalkMat));
+
+    // Concrete curb / roadbed skirts down to -0.8m so sidewalks sit solidly onto the carved terrain bed
+    const skirtMat = new THREE.MeshStandardMaterial({
+      color: 0x8f99a6,
+      roughness: 0.95,
+      side: THREE.DoubleSide,
+    });
+    const leftSkirt = buildVerticalSkirtGeometry(
+      samples,
+      (s) => -s.roadWidth / 2 - (s.hasSidewalk ? 2.0 : 0.7),
+      0.08,
+      -0.8,
+      -1,
+    );
+    const rightSkirt = buildVerticalSkirtGeometry(
+      samples,
+      (s) => s.roadWidth / 2 + (s.hasSidewalk ? 2.0 : 0.7),
+      0.08,
+      -0.8,
+      1,
+    );
+    this.group.add(new THREE.Mesh(leftSkirt, skirtMat), new THREE.Mesh(rightSkirt, skirtMat));
 
     // School-zone green belt along left shoulder!
     const schoolSamples = samples.filter((s) => s.category === 'school_zone');
