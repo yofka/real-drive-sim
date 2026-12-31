@@ -23,6 +23,9 @@ const MAX_REVERSE_MS = -6.5; // 23 km/h
 export class VehiclePhysics {
   public spec: VehicleSpec;
   public state: VehicleState;
+  public freeRun: boolean;
+  public jumpY = 0;
+  private jumpVel = 0;
   private weather: WeatherMode;
   private blinkerPeakSteer = 0;
 
@@ -32,9 +35,11 @@ export class VehiclePhysics {
     samples: RouteSample[],
     startS: number,
     requirePreDriveRoutine: boolean,
+    freeRun = false,
   ) {
     this.spec = VEHICLE_SPECS[vehicleClass];
     this.weather = weather;
+    this.freeRun = freeRun;
 
     const startLaneD = this.computeDefaultLeftLaneD(samples, startS);
     const world = frenetToWorld(samples, startS, startLaneD);
@@ -153,16 +158,16 @@ export class VehiclePhysics {
 
       if (this.state.gear === 'D') {
         if (throttleCurve > 0.01) {
-          // Taper acceleration naturally at higher speed
-          const speedFactor = Math.max(0.25, 1 - Math.max(0, this.state.speed) / MAX_FORWARD_MS);
-          accel += throttleCurve * this.spec.maxAccel * speedFactor;
+          const maxFwd = this.freeRun ? 38.0 : MAX_FORWARD_MS;
+          const accelBoost = this.freeRun ? 1.55 : 1.0;
+          const speedFactor = Math.max(0.25, 1 - Math.max(0, this.state.speed) / maxFwd);
+          accel += throttleCurve * this.spec.maxAccel * accelBoost * speedFactor;
         } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed < CREEP_SPEED_D_MS) {
-          // Authentic AT creep (~6 km/h on flat; naturally weaker on steep hills!)
           accel += 0.24 + 1.45 * (1 - Math.max(0, this.state.speed) / CREEP_SPEED_D_MS);
         }
       } else if (this.state.gear === 'R') {
         if (throttleCurve > 0.01) {
-          accel -= throttleCurve * this.spec.maxAccel * 0.95;
+          accel -= throttleCurve * this.spec.maxAccel * (this.freeRun ? 1.3 : 0.95);
         } else if (brakeCurve < 0.03 && !this.state.parkingBrakeOn && this.state.speed > CREEP_SPEED_R_MS) {
           accel -= 0.45 + 1.4 * (1 - Math.max(0, -this.state.speed) / Math.abs(CREEP_SPEED_R_MS));
         }
@@ -193,7 +198,9 @@ export class VehiclePhysics {
       // Modern AT Hill-Start Assist prevents dangerous unintended rollback against selected gear
       if (this.state.gear === 'D' && nextSpeed < 0) nextSpeed = 0;
       if (this.state.gear === 'R' && nextSpeed > 0) nextSpeed = 0;
-      this.state.speed = Math.max(MAX_REVERSE_MS, Math.min(MAX_FORWARD_MS, nextSpeed));
+      const maxFwd = this.freeRun ? 38.0 : MAX_FORWARD_MS;
+      const maxRev = this.freeRun ? -11.0 : MAX_REVERSE_MS;
+      this.state.speed = Math.max(maxRev, Math.min(maxFwd, nextSpeed));
     }
 
     // 3. Kinematic Ackermann Bicycle Model (accurately models inner-wheel off-tracking / 内輪差)
@@ -210,11 +217,21 @@ export class VehiclePhysics {
     const targetPitch = Math.max(-0.045, Math.min(0.03, this.state.longitudinalAccel * 0.006));
     this.state.pitch += (targetPitch - this.state.pitch) * Math.min(1, clampedDt * 8);
 
-    // 5. Project back onto route Frenet coordinates (s, d) and sync elevation y + smooth road pitch
+    // 5. Playful Free Run jump arc (J key)
+    if (this.jumpY > 0 || this.jumpVel !== 0) {
+      this.jumpY += this.jumpVel * clampedDt;
+      this.jumpVel -= 20.0 * clampedDt;
+      if (this.jumpY <= 0) {
+        this.jumpY = 0;
+        this.jumpVel = 0;
+      }
+    }
+
+    // 6. Project back onto route Frenet coordinates (s, d) and sync elevation y + smooth road pitch
     const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
     this.state.s = frenet.s;
     this.state.d = frenet.d;
-    this.state.y = frenet.sample.y ?? 0;
+    this.state.y = (frenet.sample.y ?? 0) + this.jumpY;
     this.state.roadGrade = frenet.sample.grade ?? 0;
     const targetRoadPitch = Math.atan(this.state.roadGrade);
     this.state.roadPitch =
@@ -222,11 +239,29 @@ export class VehiclePhysics {
       (targetRoadPitch - (this.state.roadPitch ?? targetRoadPitch)) * Math.min(1, clampedDt * 7);
   }
 
+  public triggerJump(): boolean {
+    if (!this.freeRun || this.jumpY > 0.05) return false;
+    this.jumpVel = 9.2;
+    return true;
+  }
+
   /**
-   * Soft boundary clamp only if vehicle wanders far beyond sidewalk/buildings (> halfRoad + 3.8m).
+   * Soft boundary clamp. In Free Run mode, allows wide town exploration across sidewalks & terrain with NO slowdown!
    */
   public constrainToCorridor(samples: RouteSample[]): boolean {
     const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
+    if (this.freeRun) {
+      const maxFreeOffset = 88;
+      if (Math.abs(frenet.d) > maxFreeOffset) {
+        const clampedD = Math.sign(frenet.d) * maxFreeOffset;
+        const clamped = frenetToWorld(samples, frenet.s, clampedD);
+        this.state.x = clamped.x;
+        this.state.z = clamped.z;
+        this.state.d = clampedD;
+      }
+      return false;
+    }
+
     const maxOffset = frenet.sample.roadWidth / 2 + (frenet.sample.hasSidewalk ? 2.4 : 1.4);
     if (Math.abs(frenet.d) > maxOffset) {
       const clampedD = Math.sign(frenet.d) * maxOffset;

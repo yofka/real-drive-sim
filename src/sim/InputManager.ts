@@ -124,6 +124,7 @@ export type InputAction =
   | 'zoomOut'
   | 'mirrorGlanceLeft'
   | 'peekSignal'
+  | 'jump'
   | 'toggleHelp';
 
 export function normalizePedalAxis(raw: number, rest: number, full: number): number {
@@ -229,6 +230,7 @@ export class InputManager {
       else if (code === 'KeyR') this.onAction('wipers');
       else if (code === 'KeyB') this.onAction('seatbelt');
       else if (code === 'KeyI') this.onAction('engine');
+      else if (code === 'KeyJ') this.onAction('jump');
     };
 
     this.keyUpHandler = (e: KeyboardEvent) => {

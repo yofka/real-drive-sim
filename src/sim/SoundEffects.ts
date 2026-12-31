@@ -137,6 +137,54 @@ export class SoundEffects {
     this.hornGain = null;
   }
 
+  /**
+   * Playful stress-relief bonk/boing sound when bumping into objects in invincible Free Run mode.
+   */
+  public playBonk(intensity = 0.7): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    const clamped = Math.max(0.25, Math.min(1, intensity));
+    osc.frequency.setValueAtTime(190 + clamped * 110, now);
+    osc.frequency.exponentialRampToValueAtTime(520 + clamped * 140, now + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(120, now + 0.2);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.16 * clamped, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
+  }
+
+  /**
+   * Crisp springy hop sound when jumping in Free Run mode.
+   */
+  public playJump(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(660, now + 0.16);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.12, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.21);
+  }
+
   public dispose(): void {
     this.stopHorn();
     if (this.ctx) {

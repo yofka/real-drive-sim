@@ -173,6 +173,7 @@ export interface SimulationConfig {
   autoCameraLookOnSteer: boolean; // default false to prevent motion sickness
   segmentStartS: number;
   segmentEndS: number;
+  freeRun?: boolean; // Invincible stress-relief free exploration mode
 }
 
 export interface WheelCalibration {

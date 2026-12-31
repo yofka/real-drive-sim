@@ -16,6 +16,7 @@ import { AIInstructor, type CoachMessage } from './AIInstructor';
 import { createAgentVisual, type AgentVisual } from './AgentMeshFactory';
 import { CarNavVoice, type CarNavGuidance } from './CarNavVoice';
 import { SoundEffects } from './SoundEffects';
+import { FreeRunEffects, type FreeRunStats } from './FreeRunEffects';
 import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
 import { InputManager, type InputAction } from './InputManager';
 import { ReplayRecorder } from './ReplayRecorder';
@@ -61,6 +62,8 @@ export interface HudSnapshot {
   needsLights: boolean;
   needsWipers: boolean;
   paused: boolean;
+  freeRun?: boolean;
+  freeRunStats?: FreeRunStats;
 }
 
 export interface SimCallbacks {
@@ -97,6 +100,7 @@ export class SimEngine {
   private instructor: AIInstructor;
   private carNav: CarNavVoice;
   private soundEffects = new SoundEffects();
+  private freeRunFx: FreeRunEffects | null = null;
   private latestNavGuidance: CarNavGuidance;
 
   private agentVisuals = new Map<string, AgentVisual>();
@@ -157,15 +161,22 @@ export class SimEngine {
     this.scene.add(this.roadBuilder.group);
 
     // 3. Build Physics, Cockpit, AI Traffic, Recorder, Rules, Coach, CarNav
+    const isFreeRun = Boolean(config.freeRun);
     this.physics = new VehiclePhysics(
       config.vehicleClass,
       config.weather,
       route.samples,
       config.segmentStartS,
-      config.requirePreDriveRoutine,
+      isFreeRun ? false : config.requirePreDriveRoutine,
+      isFreeRun,
     );
     this.cockpit = new CockpitAndMirrors(this.physics.spec);
     this.scene.add(this.cockpit.vehicleGroup);
+
+    if (isFreeRun) {
+      this.freeRunFx = new FreeRunEffects();
+      this.scene.add(this.freeRunFx.group);
+    }
 
     this.traffic = new TrafficSimulation(route, config);
     this.recorder = new ReplayRecorder();
@@ -184,6 +195,7 @@ export class SimEngine {
     this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
 
     this.rules = new RuleEngine(route, config, this.physics.spec, this.recorder, (inc) => {
+      if (isFreeRun) return;
       callbacks.onIncident(inc);
       this.instructor.announceIncident(inc);
     });
@@ -200,22 +212,30 @@ export class SimEngine {
     });
     this.resizeObserver.observe(container);
 
-    // Opening announcements (Car Navi start + AI Instructor welcome)
-    this.carNav.announceStart();
-    this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
-
-    if (config.requirePreDriveRoutine) {
+    // Opening announcements
+    if (isFreeRun) {
       this.instructor.speak(
-        '教習を始めます。まずシートベルト、エンジン始動、シフトをD、サイドブレーキ解除の順で発進準備をしましょう。',
-        'info',
+        'フリーラン（無敵モード）へようこそ！何度ぶつかっても大丈夫。Jキーでジャンプ、好きなだけ街をたんけんしよう！',
+        'good',
         false,
       );
     } else {
-      this.instructor.speak(
-        '走行を開始します。カーナビの地図と音声を確認しながら安全ペースで走りましょう。',
-        'info',
-        false,
-      );
+      this.carNav.announceStart();
+      this.latestNavGuidance = this.carNav.computeGuidance(this.physics.state.s);
+
+      if (config.requirePreDriveRoutine) {
+        this.instructor.speak(
+          '教習を始めます。まずシートベルト、エンジン始動、シフトをD、サイドブレーキ解除の順で発進準備をしましょう。',
+          'info',
+          false,
+        );
+      } else {
+        this.instructor.speak(
+          '走行を開始します。カーナビの地図と音声を確認しながら安全ペースで走りましょう。',
+          'info',
+          false,
+        );
+      }
     }
 
     this.lastFrameTime = performance.now();
@@ -330,6 +350,10 @@ export class SimEngine {
       this.physics.state.seatbeltOn = !this.physics.state.seatbeltOn;
     } else if (action === 'engine') {
       this.physics.state.engineOn = !this.physics.state.engineOn;
+    } else if (action === 'jump') {
+      if (this.physics.triggerJump()) {
+        this.soundEffects.playJump();
+      }
     } else if (action === 'toggleHelp') {
       this.callbacks.onToggleHelp?.();
     }
@@ -382,12 +406,44 @@ export class SimEngine {
       this.traffic.step(dt, this.simTimeSec, this.physics.state);
       this.roadBuilder.updateSignalLights((idx) => getSignalColorAtTime(idx, this.simTimeSec));
 
-      // 3. Rule Engine, Instructor & Car Navi Voice
-      // Glancing at the left door mirror counts as a left-side safety check (巻き込み確認)
-      const ruleInput = this.mirrorGlanceLeft ? { ...input, lookOffset: -1 } : input;
-      this.rules.step(dt, this.simTimeSec, this.physics.state, ruleInput, this.traffic.agents, hitBoundary);
-      this.instructor.updateProactiveCoaching(this.route, this.physics.state, this.traffic.agents);
-      this.latestNavGuidance = this.carNav.step(this.physics.state.s);
+      // 3. Free Run (invincible stress relief!) OR normal Rule Engine & Instructor
+      if (this.freeRunFx) {
+        this.freeRunFx.step(
+          dt,
+          this.physics.state,
+          this.physics.spec.width,
+          this.physics.spec.length,
+          this.traffic.agents,
+          this.physics.jumpY,
+          (label, combo, intensity) => {
+            this.soundEffects.playBonk(intensity);
+            const smp = sampleRouteAtS(this.route.samples, this.physics.state.s);
+            this.callbacks.onIncident({
+              id: `fr_${Date.now()}_${Math.random()}`,
+              timestampSec: this.simTimeSec,
+              s: this.physics.state.s,
+              lat: smp.lat,
+              lng: smp.lng,
+              heading: this.physics.state.heading,
+              speedKmh: Math.round(Math.abs(this.physics.state.speed) * 3.6),
+              severity: 'good',
+              axis: 'clearance',
+              code: 'free_run_hit',
+              title: combo >= 2 ? `ポヨーン！${label}ヒット ×${combo}` : `ポヨーン！${label}ヒット！`,
+              detail: '無敵なのでノーダメージ！どんどんたんけんしよう',
+              advice: 'そのまま走り続けよう！',
+              scoreDelta: combo * 10,
+            });
+          },
+        );
+        this.latestNavGuidance = this.carNav.step(this.physics.state.s);
+      } else {
+        // Glancing at the left door mirror counts as a left-side safety check (巻き込み確認)
+        const ruleInput = this.mirrorGlanceLeft ? { ...input, lookOffset: -1 } : input;
+        this.rules.step(dt, this.simTimeSec, this.physics.state, ruleInput, this.traffic.agents, hitBoundary);
+        this.instructor.updateProactiveCoaching(this.route, this.physics.state, this.traffic.agents);
+        this.latestNavGuidance = this.carNav.step(this.physics.state.s);
+      }
 
       // 4. Dashcam replay recording
       this.recorder.recordFrame(this.simTimeSec, this.physics.state, this.traffic.agents, input.brake > 0.15);
@@ -398,8 +454,8 @@ export class SimEngine {
       // 6. Sync 3D agent meshes
       this.syncAgentMeshes();
 
-      // 7. Auto-complete when reaching end of selected segment
-      if (this.physics.state.s >= this.config.segmentEndS - 8) {
+      // 7. Auto-complete when reaching end of selected segment (disabled in Free Run!)
+      if (!this.freeRunFx && this.physics.state.s >= this.config.segmentEndS - 8) {
         this.finishSession(true);
         return;
       }
@@ -489,6 +545,8 @@ export class SimEngine {
           this.config.weather === 'rain',
         needsWipers: this.config.weather === 'rain',
         paused: this.paused,
+        freeRun: Boolean(this.freeRunFx),
+        freeRunStats: this.freeRunFx ? { ...this.freeRunFx.stats } : undefined,
       });
     }
   };
@@ -516,10 +574,15 @@ export class SimEngine {
         agent.kind === 'lead_car' ||
         agent.kind === 'cyclist';
 
-      vis.group.position.set(agent.x, ay, agent.z);
+      const knock = this.freeRunFx?.knockStates.get(agent.id);
+      vis.group.position.set(
+        agent.x + (knock?.ox ?? 0),
+        ay + (knock?.oy ?? 0),
+        agent.z + (knock?.oz ?? 0),
+      );
       vis.group.rotation.order = 'YXZ';
-      const pitchX = !isVehicle ? 0 : agent.kind === 'oncoming_car' ? -slopeRad : slopeRad;
-      vis.group.rotation.set(pitchX, -agent.heading, 0);
+      const pitchX = (!isVehicle ? 0 : agent.kind === 'oncoming_car' ? -slopeRad : slopeRad) + (knock?.rotX ?? 0);
+      vis.group.rotation.set(pitchX, -agent.heading + (knock?.rotY ?? 0), 0);
 
       if (vis.hazardMat) {
         vis.hazardMat.emissiveIntensity = agent.hazardLights && blinkOn ? 2.2 : 0.05;
@@ -544,6 +607,7 @@ export class SimEngine {
     this.inputManager.detach();
     this.instructor.stop();
     this.soundEffects.dispose();
+    this.freeRunFx?.dispose();
     this.cockpit.dispose();
     this.renderer.dispose();
     this.container.innerHTML = '';

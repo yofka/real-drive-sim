@@ -379,7 +379,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
     hud && blinkOn && (hud.vehicle.blinker === 'right' || hud.vehicle.blinker === 'hazard');
 
   const showPreDriveOverlay =
-    config.requirePreDriveRoutine && hud !== null && !hud.preDriveReady && speedKmh < 3;
+    !config.freeRun && config.requirePreDriveRoutine && hud !== null && !hud.preDriveReady && speedKmh < 3;
 
   return (
     <div className="driving-screen" style={{ '--mirror-scale': mirrorScale } as React.CSSProperties}>
@@ -536,25 +536,48 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
-      {/* Top-Right Score & Session Controls */}
+      {/* Top-Right Score / Free-Run Stats & Session Controls */}
       <div className="hud-top-right-controls">
         <div className="score-pill">
-          <div>
-            <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)' }}>安全スコア</div>
-            <div
-              className="score-number"
-              style={{
-                color:
-                  (hud?.score ?? 100) >= 85
-                    ? '#4ade80'
-                    : (hud?.score ?? 100) >= 65
-                      ? '#fbbf24'
-                      : '#f87171',
-              }}
-            >
-              {hud?.score ?? 100}
+          {hud?.freeRun ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div>
+                <div style={{ fontSize: '0.68rem', color: '#fde68a', fontWeight: 700 }}>無敵フリーラン</div>
+                <div
+                  className="score-number"
+                  style={{ color: '#fbbf24', fontSize: '1.15rem' }}
+                >
+                  {hud.freeRunStats?.hitCount ?? 0} HIT
+                  {(hud.freeRunStats?.combo ?? 0) >= 2 && (
+                    <span style={{ fontSize: '0.82rem', color: '#f472b6', marginLeft: 6 }}>
+                      ×{hud.freeRunStats?.combo}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)', lineHeight: 1.35 }}>
+                <div>最高 {hud.freeRunStats?.maxSpeedKmh ?? 0} km/h</div>
+                <div>走行 {((hud.freeRunStats?.distanceMeters ?? 0) / 1000).toFixed(2)} km</div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-on-dark-muted)' }}>安全スコア</div>
+              <div
+                className="score-number"
+                style={{
+                  color:
+                    (hud?.score ?? 100) >= 85
+                      ? '#4ade80'
+                      : (hud?.score ?? 100) >= 65
+                        ? '#fbbf24'
+                        : '#f87171',
+                }}
+              >
+                {hud?.score ?? 100}
+              </div>
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 6 }}>
             <button
               type="button"
@@ -949,6 +972,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                   <li><kbd>M</kbd>：左サイドミラーを見る／戻す</li>
                   <li><kbd>/</kbd>：ルームミラー横から信号を見る／戻す</li>
                   <li><kbd>T</kbd>：車体透過・cm車両感覚ガイド</li>
+                  <li><kbd>J</kbd>：ジャンプ（フリーラン時）</li>
                   <li><kbd>?</kbd>：この一覧を表示／閉じる（<kbd>Esc</kbd>）</li>
                 </ul>
               </div>
@@ -966,6 +990,18 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       <div className="hud-bottom-bar">
         {/* Left: In-car switches */}
         <div className="vehicle-switches">
+          {hud?.freeRun && (
+            <button
+              id="free-run-jump-btn"
+              type="button"
+              className="switch-btn active"
+              style={{ borderColor: '#f59e0b', color: '#fde68a' }}
+              onClick={() => engineRef.current?.handleAction('jump')}
+              title="ピョーンとジャンプ！ (J)"
+            >
+              ジャンプ(J)
+            </button>
+          )}
           <button
             id="toggle-spatial-guide-btn"
             type="button"

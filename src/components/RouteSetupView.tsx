@@ -709,23 +709,43 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
 
           {/* Coaching & Pre-drive options */}
           <div className="section-block">
-            <h2 className="section-heading">教習モード＆リアル手順</h2>
-            <div className="choice-grid two-col">
+            <h2 className="section-heading">プレイモード＆リアル手順</h2>
+            <div className="choice-grid">
               <button
                 type="button"
-                className={`choice-card ${config.coachingMode === 'assist' ? 'selected' : ''}`}
-                onClick={() => onChangeConfig({ ...config, coachingMode: 'assist' })}
+                className={`choice-card ${!config.freeRun && config.coachingMode === 'assist' ? 'selected' : ''}`}
+                onClick={() => onChangeConfig({ ...config, freeRun: false, coachingMode: 'assist' })}
               >
                 <span className="choice-title">サポート教習（推奨）</span>
                 <span className="choice-sub">危険80m手前でAI先読み音声</span>
               </button>
               <button
                 type="button"
-                className={`choice-card ${config.coachingMode === 'exam' ? 'selected' : ''}`}
-                onClick={() => onChangeConfig({ ...config, coachingMode: 'exam' })}
+                className={`choice-card ${!config.freeRun && config.coachingMode === 'exam' ? 'selected' : ''}`}
+                onClick={() => onChangeConfig({ ...config, freeRun: false, coachingMode: 'exam' })}
               >
                 <span className="choice-title">実践テスト</span>
                 <span className="choice-sub">事前ヒントなし・講評のみ</span>
+              </button>
+              <button
+                id="mode-free-run-btn"
+                type="button"
+                className={`choice-card ${config.freeRun ? 'selected' : ''}`}
+                style={
+                  config.freeRun
+                    ? { borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.16)' }
+                    : undefined
+                }
+                onClick={() =>
+                  onChangeConfig({
+                    ...config,
+                    freeRun: true,
+                    requirePreDriveRoutine: false,
+                  })
+                }
+              >
+                <span className="choice-title">フリーラン（無敵）</span>
+                <span className="choice-sub">何度当たってもOK・自由に街たんけん！</span>
               </button>
             </div>
 
@@ -818,7 +838,9 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
             onClick={onStartDrive}
           >
             <Play size={18} />
-            運転シミュレーションを開始（{segmentLengthKm.toFixed(1)} km / 約{segmentEstMin}分）
+            {config.freeRun
+              ? `フリーラン開始（無敵モード・${segmentLengthKm.toFixed(1)} km）`
+              : `運転シミュレーションを開始（${segmentLengthKm.toFixed(1)} km / 約${segmentEstMin}分）`}
           </button>
         </div>
       </aside>

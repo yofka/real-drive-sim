@@ -118,4 +118,20 @@ describe('VehiclePhysics', () => {
     expect(upCar.state.speed).toBeGreaterThanOrEqual(0);
     expect(upCar.state.roadPitch).toBeGreaterThan(0.04);
   });
+
+  it('supports Free Run jump arc, no off-road slowdown, and higher speed', () => {
+    const car = new VehiclePhysics('compact', 'clear', route.samples, 20, false, true);
+    expect(car.freeRun).toBe(true);
+    expect(car.triggerJump()).toBe(true);
+
+    let peakJump = 0;
+    for (let i = 0; i < 60; i++) {
+      car.step(0.02, { ...NEUTRAL_INPUT, throttle: 1.0 }, route.samples);
+      if (car.jumpY > peakJump) peakJump = car.jumpY;
+    }
+    expect(peakJump).toBeGreaterThan(1.5);
+    expect(car.jumpY).toBe(0);
+    expect(car.constrainToCorridor(route.samples)).toBe(false);
+    expect(car.state.speed).toBeGreaterThan(4.5);
+  });
 });
