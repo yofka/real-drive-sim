@@ -30,6 +30,10 @@ import { RoadBuilder } from './RoadBuilder';
 import { RuleEngine, type StopSignStatus } from './RuleEngine';
 import { SceneryBuilder, type TerrainStatusSnapshot } from './SceneryBuilder';
 import {
+  runSceneIntegrityAudit,
+  type SceneIntegrityReport,
+} from './SceneIntegrityAuditor';
+import {
   computeSpatialClearance,
   type SpatialClearanceTelemetry,
 } from './SpatialClearance';
@@ -70,6 +74,7 @@ export interface HudSnapshot {
   paused: boolean;
   plateauStatus: PlateauStatusSnapshot;
   terrainStatus: TerrainStatusSnapshot;
+  sceneAudit: SceneIntegrityReport | null;
 }
 
 export interface SimCallbacks {
@@ -109,6 +114,8 @@ export class SimEngine {
   private carNav: CarNavVoice;
   private soundEffects = new SoundEffects();
   private latestNavGuidance: CarNavGuidance;
+  private latestSceneAudit: SceneIntegrityReport | null = null;
+  private auditTimer: number | null = null;
 
   private agentVisuals = new Map<string, AgentVisual>();
   private viewMode: CameraViewMode = 'cockpit';
@@ -166,17 +173,22 @@ export class SimEngine {
       config.timeOfDay,
       config.weather,
       scenerySettings,
+      () => {
+        this.plateauManager.onTerrainReady();
+        this.scheduleSceneAudit();
+      },
     );
     this.scene.add(this.sceneryBuilder.group);
 
-    this.plateauManager = new PlateauTilesManager(
-      route,
-      scenerySettings,
-      config.timeOfDay,
-      (hasPlateauBuildings) => {
+    this.plateauManager = new PlateauTilesManager(route, scenerySettings, config.timeOfDay, {
+      onBuildingsVisibleChange: (hasPlateauBuildings) => {
         this.sceneryBuilder.setOsmBuildingsVisible(!hasPlateauBuildings);
+        this.scheduleSceneAudit();
       },
-    );
+      sampleTerrainHeight: (x, z) => this.sceneryBuilder.sampleTerrainHeightAt(x, z),
+      isTerrainReady: () => this.sceneryBuilder.isTerrainReady(),
+      onTilesChanged: () => this.scheduleSceneAudit(),
+    });
     this.scene.add(this.plateauManager.group);
     this.plateauManager.start(this.camera, this.renderer);
 
@@ -250,6 +262,7 @@ export class SimEngine {
       );
     }
 
+    this.scheduleSceneAudit();
     this.lastFrameTime = performance.now();
     this.loop(this.lastFrameTime);
   }
@@ -526,12 +539,47 @@ export class SimEngine {
         paused: this.paused,
         plateauStatus: this.plateauManager.getStatus(),
         terrainStatus: this.sceneryBuilder.getTerrainStatus(),
+        sceneAudit: this.latestSceneAudit,
       });
     }
   };
 
   public adjustPlateauHeightOffset(deltaMeters: number): number {
     return this.plateauManager.adjustManualHeightOffset(deltaMeters);
+  }
+
+  private scheduleSceneAudit(): void {
+    if (this.finished) return;
+    if (this.auditTimer !== null) {
+      window.clearTimeout(this.auditTimer);
+    }
+    this.auditTimer = window.setTimeout(() => {
+      this.auditTimer = null;
+      if (!this.finished) {
+        this.runSceneAuditNow();
+      }
+    }, 550);
+  }
+
+  public runSceneAuditNow(): SceneIntegrityReport {
+    const report = runSceneIntegrityAudit({
+      samples: this.route.samples,
+      sampleTerrainHeight: (x, z) => this.sceneryBuilder.sampleTerrainHeightAt(x, z),
+      buildingRoots: [
+        this.sceneryBuilder.getOsmBuildingsGroup(),
+        this.sceneryBuilder.getOsmStructuresGroup(),
+        ...this.plateauManager.getBuildingGroups(),
+      ],
+      sanitizedPlateauBuildings: this.plateauManager.getStatus().sanitizedBuildingCount,
+      focusXZ: { x: this.physics.state.x, z: this.physics.state.z },
+    });
+    this.latestSceneAudit = report;
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as Record<string, unknown>;
+      w.__REAL_DRIVE_SIM_AUDIT__ = report;
+      w.__REAL_DRIVE_SIM_RUN_AUDIT__ = () => this.runSceneAuditNow();
+    }
+    return report;
   }
 
   private syncAgentMeshes(): void {
@@ -581,6 +629,10 @@ export class SimEngine {
 
   public dispose(): void {
     this.finished = true;
+    if (this.auditTimer !== null) {
+      window.clearTimeout(this.auditTimer);
+      this.auditTimer = null;
+    }
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     this.inputManager.detach();

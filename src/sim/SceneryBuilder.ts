@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   DEFAULT_SCENERY_SETTINGS,
+  type BuildingFootprint,
   type RouteData,
   type RouteFeature,
   type RouteSample,
@@ -126,15 +127,17 @@ export function computeSafeTerrainY(
   const extraMargin = Math.max(4.5, cellDiag * 0.9);
   const innerLock = lock.halfW + (lock.hasSidewalk ? 2.4 : 1.1) + extraMargin;
   const distBeyond = Math.max(0, lock.dist - innerLock);
-  const outerBlend = Math.max(22, cellDiag * 1.6);
+  // Tight transition band so terraced hillsides & retaining walls (e.g. Yokohama Mitsuzawa)
+  // climb promptly to real GSI DEM elevation right under hillside buildings!
+  const outerBlend = Math.max(12, cellDiag * 1.1);
 
   if (relativeDemRelief === undefined || relativeDemRelief === null || !Number.isFinite(relativeDemRelief)) {
     return lock.roadY - ROAD_UNDER_CLEARANCE;
   }
 
-  // Natural embankment rise cap (~22°) so steep LiDAR walls/buildings next to the road never overhang the curb
-  const maxRise = distBeyond * 0.4;
-  const maxDrop = distBeyond * 0.85 + 6.0;
+  // Allow up to ~61° retaining-wall slopes away from the road corridor while blocking vertical LiDAR spikes
+  const maxRise = distBeyond * 1.8;
+  const maxDrop = distBeyond * 1.8 + 6.0;
   const clampedRelief = Math.max(-maxDrop, Math.min(maxRise, relativeDemRelief));
 
   const t = Math.max(0, Math.min(1, distBeyond / outerBlend));
@@ -142,6 +145,15 @@ export function computeSafeTerrainY(
   const baseY = lock.roadY - ROAD_UNDER_CLEARANCE;
   const targetY = lock.roadY + clampedRelief - 0.15;
   return baseY * (1 - smoothT) + targetY * smoothT;
+}
+
+interface TerrainGridMeta {
+  minX: number;
+  minZ: number;
+  spanX: number;
+  spanZ: number;
+  cols: number;
+  rows: number;
 }
 
 export class SceneryBuilder {
@@ -152,10 +164,16 @@ export class SceneryBuilder {
   private osmBuildingsGroup = new THREE.Group();
   private osmStructuresGroup = new THREE.Group();
   private terrainMesh: THREE.Mesh | null = null;
+  private terrainGridMeta: TerrainGridMeta | null = null;
   private orthoTexture: THREE.CanvasTexture | null = null;
   private disposed = false;
   private hasDem = false;
   private hasOrtho = false;
+  private terrainUpgradeSettled = false;
+  private activeBuildings: BuildingFootprint[] = [];
+  private activeTimeOfDay: TimeOfDay = 'day';
+  private activeLightweight = false;
+  private onTerrainUpgraded?: () => void;
 
   constructor(
     scene: THREE.Scene,
@@ -165,7 +183,10 @@ export class SceneryBuilder {
     timeOfDay: TimeOfDay,
     weather: WeatherMode,
     scenery: ScenerySettings = DEFAULT_SCENERY_SETTINGS,
+    onTerrainUpgraded?: () => void,
   ) {
+    this.onTerrainUpgraded = onTerrainUpgraded;
+    this.terrainUpgradeSettled = !(scenery.enableDemTerrain && route.source === 'osm');
     this.setupLightingAndSky(scene, timeOfDay, weather);
     this.group.add(this.osmBuildingsGroup, this.osmStructuresGroup);
 
@@ -203,6 +224,53 @@ export class SceneryBuilder {
 
   public getTerrainStatus(): TerrainStatusSnapshot {
     return { hasDem: this.hasDem, hasOrtho: this.hasOrtho };
+  }
+
+  public isTerrainReady(): boolean {
+    return this.terrainUpgradeSettled;
+  }
+
+  public getOsmBuildingsGroup(): THREE.Group {
+    return this.osmBuildingsGroup;
+  }
+
+  public getOsmStructuresGroup(): THREE.Group {
+    return this.osmStructuresGroup;
+  }
+
+  /**
+   * Evaluate the exact barycentric triangle height of the current 3D terrain mesh at world (x, z).
+   * Used by both PlateauTilesManager (flat-roadside check) and SceneIntegrityAuditor.
+   */
+  public sampleTerrainHeightAt(x: number, z: number): number | null {
+    if (!this.terrainMesh || !this.terrainGridMeta) return null;
+    const { minX, minZ, spanX, spanZ, cols, rows } = this.terrainGridMeta;
+    const u = ((x - minX) / spanX) * cols;
+    const v = ((z - minZ) / spanZ) * rows;
+    if (u < 0 || u > cols || v < 0 || v > rows) return null;
+
+    const cx = Math.min(cols - 1, Math.floor(u));
+    const rz = Math.min(rows - 1, Math.floor(v));
+    const fx = u - cx;
+    const fz = v - rz;
+
+    const pos = this.terrainMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const stride = cols + 1;
+    const a = rz * stride + cx;
+    const b = a + 1;
+    const c = a + stride;
+    const d = c + 1;
+
+    const ya = pos.getY(a);
+    const yb = pos.getY(b);
+    const yc = pos.getY(c);
+    const yd = pos.getY(d);
+
+    // Matches index triangulation: (a, c, b) for fx + fz <= 1, (b, c, d) for fx + fz > 1
+    if (fx + fz <= 1) {
+      return ya + fx * (yb - ya) + fz * (yc - ya);
+    }
+    return yd + (1 - fx) * (yc - yd) + (1 - fz) * (yb - yd);
   }
 
   private setupLightingAndSky(
@@ -483,6 +551,7 @@ export class SceneryBuilder {
       polygonOffsetUnits: 4,
     });
     this.terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    this.terrainGridMeta = { minX, minZ, spanX, spanZ, cols, rows };
     this.group.add(this.terrainMesh);
 
     // Far-horizon base ground plane safely below lowest valley so valleys never clip
@@ -540,7 +609,7 @@ export class SceneryBuilder {
     const uvAttr = terrainGeo.getAttribute('uv') as THREE.BufferAttribute;
 
     // 1. Apply 2D GSI DEM as RELATIVE roadside relief (demH - nearestRoadDemH) so datum drift
-    //    between Open-Meteo road elevation and GSI 5m LiDAR can NEVER lift terrain over the road!
+    //    between road elevation and GSI 5m LiDAR can NEVER lift terrain over the road!
     if (demSampler) {
       const sampleDemH = new Float64Array(active.length);
       for (let i = 0; i < active.length; i++) {
@@ -568,6 +637,7 @@ export class SceneryBuilder {
       posAttr.needsUpdate = true;
       terrainGeo.computeVertexNormals();
       this.hasDem = true;
+      this.regroundOsmBuildingsToTerrain();
     }
 
     // 2. Drape GSI Seamless Aerial Photo onto the 3D terrain mesh via exact Web Mercator UVs
@@ -591,6 +661,9 @@ export class SceneryBuilder {
       terrainMat.needsUpdate = true;
       this.hasOrtho = true;
     }
+
+    this.terrainUpgradeSettled = true;
+    this.onTerrainUpgraded?.();
   }
 
   private buildBuildings(
@@ -620,8 +693,53 @@ export class SceneryBuilder {
         b.z <= maxZ + 105,
     );
 
+    this.activeBuildings = filtered;
+    this.activeTimeOfDay = timeOfDay;
+    this.activeLightweight = lightweight;
     const batchedGroup = buildDetailedBuildingsGroup(filtered, timeOfDay, lightweight);
     this.osmBuildingsGroup.add(batchedGroup);
+  }
+
+  private regroundOsmBuildingsToTerrain(): void {
+    if (this.activeBuildings.length === 0 || !this.terrainMesh) return;
+    const grounded = this.activeBuildings.map((b) => {
+      const samplePts: Array<{ x: number; z: number }> = [{ x: b.x, z: b.z }];
+      if (b.polygon && b.polygon.length >= 3) {
+        for (const p of b.polygon) {
+          samplePts.push({ x: b.x + p.x, z: b.z + p.z });
+        }
+      } else {
+        const hw = b.width * 0.5;
+        const hd = b.depth * 0.5;
+        samplePts.push(
+          { x: b.x - hw, z: b.z - hd },
+          { x: b.x + hw, z: b.z - hd },
+          { x: b.x + hw, z: b.z + hd },
+          { x: b.x - hw, z: b.z + hd },
+        );
+      }
+      let minTy = Infinity;
+      for (const pt of samplePts) {
+        const ty = this.sampleTerrainHeightAt(pt.x, pt.z);
+        if (ty !== null && ty < minTy) minTy = ty;
+      }
+      return Number.isFinite(minTy) ? { ...b, y: minTy } : b;
+    });
+
+    // Dispose old fallback meshes before replacing with DEM-grounded meshes
+    this.osmBuildingsGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m && 'dispose' in m) m.dispose();
+        }
+      }
+    });
+    this.osmBuildingsGroup.clear();
+    this.osmBuildingsGroup.add(
+      buildDetailedBuildingsGroup(grounded, this.activeTimeOfDay, this.activeLightweight),
+    );
   }
 
   private buildRainSystem(): void {

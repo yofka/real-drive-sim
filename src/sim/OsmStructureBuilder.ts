@@ -464,7 +464,7 @@ export function buildOsmStructuresAndLandGroup(
     if (!inBounds(t.x, t.z)) continue;
     // Never place a tree inside the drivable road or sidewalk (keep crown clear of lane)
     let clear = true;
-    for (let i = 0; i < activeSamples.length; i += 2) {
+    for (let i = 0; i < activeSamples.length; i++) {
       const s = activeSamples[i];
       const clearance = s.roadWidth * 0.5 + (s.hasSidewalk ? 3.5 : 2.3);
       if (Math.hypot(s.x - t.x, s.z - t.z) < clearance) {

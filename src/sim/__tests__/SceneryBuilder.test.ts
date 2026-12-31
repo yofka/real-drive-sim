@@ -80,4 +80,33 @@ describe('SceneryBuilder terrain corridor clearance', () => {
     const farHillY = computeSafeTerrainY(farLock, cellDiag, 20.0);
     expect(farHillY).toBeGreaterThan(3.0 + 10.0);
   });
+
+  it('rises steeply beside Mitsuzawa-style +18m roadside cliffs so hillside PLATEAU buildings never float', () => {
+    const segments = [
+      {
+        ax: 0,
+        az: 0,
+        ay: 10,
+        bx: 0,
+        bz: -100,
+        by: 10,
+        halfW: 5.5,
+        hasSidewalk: true,
+        sampleIdx: 0,
+      },
+    ];
+    const cellDiag = Math.hypot(8, 8);
+
+    // Road centerline & sidewalk remain strictly below roadY = 10
+    for (const x of [0, 5.5, 7.5]) {
+      const lock = evaluateTerrainVertexRoadLock(x, -50, segments, cellDiag);
+      expect(computeSafeTerrainY(lock, cellDiag, 18.0)).toBeLessThanOrEqual(10 - 0.35);
+    }
+
+    // 30m off-road on a +18m cliff (real height y = 28m): terrain should climb close to 28m (not crushed to ~14m!)
+    const hillLock = evaluateTerrainVertexRoadLock(30, -50, segments, cellDiag);
+    const hillY = computeSafeTerrainY(hillLock, cellDiag, 18.0);
+    expect(hillY).toBeGreaterThan(10 + 15.0);
+    expect(hillY).toBeLessThanOrEqual(10 + 18.0);
+  });
 });

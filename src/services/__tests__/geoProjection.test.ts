@@ -55,10 +55,31 @@ describe('geoProjection', () => {
       }
       for (const b of r.buildings) {
         expect(
-          isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, r.samples),
+          isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, r.samples, b.polygon),
         ).toBe(true);
       }
     }
+
+    // Regression test (Yokohama Mitsuzawa): a huge 45m x 45m building whose center & corners are > 8m
+    // from the road centerline, yet the road cuts through its interior/edges, MUST be rejected!
+    const straightSamples = resamplePolyline(
+      [
+        { lat: 35.47, lng: 139.61, roadWidth: 8, lanes: 2, speedLimit: 40, category: 'arterial', yellowCenterLine: false, hasSidewalk: true },
+        { lat: 35.471, lng: 139.61, roadWidth: 8, lanes: 2, speedLimit: 40, category: 'arterial', yellowCenterLine: false, hasSidewalk: true },
+      ],
+      { lat: 35.47, lng: 139.61 },
+      4,
+    );
+    expect(isBuildingClearOfRoad(14, -50, 45, 45, 0, straightSamples)).toBe(false);
+    // Arbitrary polygon with a protruding wing crossing x=0 must also be rejected
+    expect(
+      isBuildingClearOfRoad(20, -50, 10, 10, 0, straightSamples, [
+        { x: -22, z: -4 },
+        { x: 5, z: -4 },
+        { x: 5, z: 4 },
+        { x: -22, z: 4 },
+      ]),
+    ).toBe(false);
   });
 
   it('rounds a sharp 90-degree intersection corner into a smooth circular arc', () => {
@@ -129,5 +150,30 @@ describe('geoProjection', () => {
     expect(vTarget.x).toBeCloseTo(120, 0);
     expect(vTarget.z).toBeCloseTo(-100, 0);
     expect(Math.abs(vTarget.y)).toBeLessThan(0.5);
+  });
+
+  it('keeps horizontal drift between geoToLocalXZ and PLATEAU ECEF-EUS under 0.5m even 5km from origin', () => {
+    // Regression test for Chofu-Tanashi road drift (old equatorial sphere drifted 3.33 m/km N-S!)
+    const origin = { lat: 35.6615, lng: 139.5468 };
+    const h0 = 45.0;
+    const mat = new THREE.Matrix4().fromArray(computeEcefToLocalEusMatrixElements(origin, h0));
+
+    const distances = [1000, 3000, 5000];
+    const bearings = [0, 45, 90, 135, 180, 225, 270, 315];
+
+    for (const dist of distances) {
+      for (const deg of bearings) {
+        const rad = (deg * Math.PI) / 180;
+        const x = Math.sin(rad) * dist;
+        const z = -Math.cos(rad) * dist;
+        const geo = localXZToGeo(x, z, origin);
+        const xzBack = geoToLocalXZ(geo, origin);
+        const ecef = geodeticToEcef(geo.lat, geo.lng, h0);
+        const eus = new THREE.Vector3(ecef.x, ecef.y, ecef.z).applyMatrix4(mat);
+
+        const horizErr = Math.hypot(xzBack.x - eus.x, xzBack.z - eus.z);
+        expect(horizErr).toBeLessThan(0.5);
+      }
+    }
   });
 });

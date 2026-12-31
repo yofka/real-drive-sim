@@ -24,7 +24,7 @@ import { enrichRouteWithRealElevation } from './elevationService';
 import { resolvePlateauDatasetsForRoute } from './plateauService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v6';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v8';
 
 export interface GeocodeResult {
   label: string;
@@ -530,7 +530,7 @@ export async function fetchRealOsmRoute(
     let nearestHeading = 0;
     let nearestWidth = 6;
     let nearestY = 0;
-    for (let i = 0; i < samples.length; i += 4) {
+    for (let i = 0; i < samples.length; i++) {
       const d = Math.hypot(samples[i].x - lx, samples[i].z - lz);
       if (d < nearestDist) {
         nearestDist = d;
@@ -777,12 +777,27 @@ export async function fetchRealOsmRoute(
       if (nearestDist > 70 || nearestDist < nearestWidth * 0.5 + 1.4) continue;
       const pts = el.geometry.slice(0, 30).map((g) => {
         const p = geoToLocalXZ({ lat: g.lat, lng: g.lon }, origin);
-        return { x: p.x, y: findNearestSample(p.x, p.z).nearestY, z: p.z };
+        const near = findNearestSample(p.x, p.z);
+        return { x: p.x, y: near.nearestY, z: p.z, clear: near.nearestDist >= near.nearestWidth * 0.5 + 1.1 };
       });
+      // Reject barrier if any vertex or segment midpoint cuts across the roadway
+      let barrierClear = pts.every((p) => p.clear);
+      if (barrierClear) {
+        for (let i = 0; i < pts.length - 1; i++) {
+          const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+          const mz = (pts[i].z + pts[i + 1].z) * 0.5;
+          const nearM = findNearestSample(mx, mz);
+          if (nearM.nearestDist < nearM.nearestWidth * 0.5 + 1.1) {
+            barrierClear = false;
+            break;
+          }
+        }
+      }
+      if (!barrierClear) continue;
       osmStructures.push({
         id: `osm_bar_${el.id}`,
         kind: tags.barrier,
-        points: pts,
+        points: pts.map(({ x, y, z }) => ({ x, y, z })),
         height: parseOsmMeters(tags.height),
       });
       continue;

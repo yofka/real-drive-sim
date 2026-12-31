@@ -25,9 +25,45 @@ function seededRandom(seed: number): () => number {
   };
 }
 
+function pointInPolygon2D(px: number, pz: number, poly: ReadonlyArray<{ x: number; z: number }>): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const zi = poly[i].z;
+    const xj = poly[j].x;
+    const zj = poly[j].z;
+    const intersect =
+      zi > pz !== zj > pz && px < ((xj - xi) * (pz - zi)) / (zj - zi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointToSegmentDistSq2D(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  const t =
+    lenSq > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq)) : 0;
+  const cx = ax + abx * t;
+  const cz = az + abz * t;
+  const dx = px - cx;
+  const dz = pz - cz;
+  return dx * dx + dz * dz;
+}
+
 /**
- * Verify that an oriented building/wall footprint (BoxGeometry width=X, depth=Z rotated by Y=rotation)
- * never intrudes into the paved carriageway or sidewalk of ANY segment of the route (including corners).
+ * Verify that an oriented building/wall footprint (or arbitrary OSM polygon)
+ * never intrudes into the paved carriageway or sidewalk of ANY segment of the route.
+ * Uses exact 2D circle-vs-polygon intersection (containment + edge distance) so even
+ * 50m+ buildings or curved roads can NEVER overlap.
  */
 export function isBuildingClearOfRoad(
   bx: number,
@@ -36,30 +72,34 @@ export function isBuildingClearOfRoad(
   depth: number,
   rotation: number,
   samples: RouteSample[],
+  polygon?: Array<{ x: number; z: number }>,
 ): boolean {
-  const hw = width / 2;
-  const hd = depth / 2;
-  const cos = Math.cos(rotation);
-  const sin = Math.sin(rotation);
-  const maxRadius = Math.hypot(hw, hd);
+  let worldPoly: Array<{ x: number; z: number }>;
+  let maxRadius = 0;
 
-  // Sample 9 points on the footprint (center, 4 corners, 4 edge midpoints)
-  const localPts: [number, number][] = [
-    [0, 0],
-    [-hw, -hd],
-    [hw, -hd],
-    [hw, hd],
-    [-hw, hd],
-    [0, -hd],
-    [0, hd],
-    [-hw, 0],
-    [hw, 0],
-  ];
-  // Three.js rotation.y = r maps local (lx, lz) -> world (lx*cos + lz*sin, -lx*sin + lz*cos)
-  const worldPts = localPts.map(([lx, lz]) => ({
-    x: bx + lx * cos + lz * sin,
-    z: bz - lx * sin + lz * cos,
-  }));
+  if (polygon && polygon.length >= 3) {
+    worldPoly = polygon.map((p) => {
+      const r = Math.hypot(p.x, p.z);
+      if (r > maxRadius) maxRadius = r;
+      return { x: bx + p.x, z: bz + p.z };
+    });
+  } else {
+    const hw = width / 2;
+    const hd = depth / 2;
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    maxRadius = Math.hypot(hw, hd);
+    // Three.js rotation.y = r maps local (lx, lz) -> world (lx*cos + lz*sin, -lx*sin + lz*cos)
+    worldPoly = [
+      [-hw, -hd],
+      [hw, -hd],
+      [hw, hd],
+      [-hw, hd],
+    ].map(([lx, lz]) => ({
+      x: bx + lx * cos + lz * sin,
+      z: bz - lx * sin + lz * cos,
+    }));
+  }
 
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
@@ -68,8 +108,17 @@ export function isBuildingClearOfRoad(
     const centerDist = Math.hypot(s.x - bx, s.z - bz);
     if (centerDist > roadClearance + maxRadius + 2) continue;
 
-    for (const pt of worldPts) {
-      if (Math.hypot(s.x - pt.x, s.z - pt.z) < roadClearance) {
+    // Exact test 1: road centerline lies strictly inside the building polygon
+    if (pointInPolygon2D(s.x, s.z, worldPoly)) {
+      return false;
+    }
+
+    // Exact test 2: any polygon edge comes closer than roadClearance to the road sample
+    const clearSq = roadClearance * roadClearance;
+    for (let e = 0; e < worldPoly.length; e++) {
+      const a = worldPoly[e];
+      const b = worldPoly[(e + 1) % worldPoly.length];
+      if (pointToSegmentDistSq2D(s.x, s.z, a.x, a.z, b.x, b.z) < clearSq) {
         return false;
       }
     }
@@ -87,9 +136,11 @@ export function generateJapaneseRoadsideBuildings(
   seed = 104729,
 ): BuildingFootprint[] {
   const rand = seededRandom(seed);
-  // Filter any existing OSM buildings that might overlap the roadway
-  const result: BuildingFootprint[] = existing.filter((b) =>
-    isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, samples),
+  // Filter any existing OSM buildings that might overlap the roadway (skip check for overhead skybridges minHeight >= 4.5m)
+  const result: BuildingFootprint[] = existing.filter(
+    (b) =>
+      (b.minHeight ?? 0) >= 4.5 ||
+      isBuildingClearOfRoad(b.x, b.z, b.width, b.depth, b.rotation, samples, b.polygon),
   );
   const spacing = 11.5;
   let lastS = -spacing;

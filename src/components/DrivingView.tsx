@@ -591,8 +591,13 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           </div>
         </div>
 
-        {/* PLATEAU 3D City Model & GSI Terrain Status / Attribution Pill */}
-        {(hud?.plateauStatus?.enabled || hud?.terrainStatus?.hasDem || hud?.terrainStatus?.hasOrtho) && (
+        {/* PLATEAU 3D City Model, GSI Terrain & Scene Integrity Status Pill */}
+        {(hud?.plateauStatus?.enabled ||
+          hud?.terrainStatus?.hasDem ||
+          hud?.terrainStatus?.hasOrtho ||
+          (typeof window !== 'undefined' &&
+            new URLSearchParams(window.location.search).get('audit') === '1') ||
+          (hud?.sceneAudit && !hud.sceneAudit.passed)) && (
           <div
             style={{
               marginTop: 6,
@@ -613,7 +618,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span>
                   {hud.plateauStatus.state === 'active'
-                    ? `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル)`
+                    ? `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル${
+                        hud.plateauStatus.sanitizedBuildingCount > 0
+                          ? `・路上除去${hud.plateauStatus.sanitizedBuildingCount}棟`
+                          : ''
+                      })`
                     : hud.plateauStatus.state === 'loading'
                       ? 'PLATEAU 3D読込中…'
                       : 'OSM高精細フォールバック'}
@@ -642,6 +651,24 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                 )}
               </div>
             )}
+            {hud?.sceneAudit &&
+              ((typeof window !== 'undefined' &&
+                new URLSearchParams(window.location.search).get('audit') === '1') ||
+                !hud.sceneAudit.passed) && (
+                <div
+                  data-testid="scene-audit-badge"
+                  data-audit-json={JSON.stringify(hud.sceneAudit)}
+                  style={{
+                    color: hud.sceneAudit.passed ? '#4ade80' : '#fbbf24',
+                    fontSize: '0.64rem',
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                >
+                  {hud.sceneAudit.passed
+                    ? `3D整合性OK (地形被さり0 / 車道侵入0 / 宙浮き0/${hud.sceneAudit.checkedBuildingCount})`
+                    : `3D検知: ${hud.sceneAudit.warnings.join(' / ')}`}
+                </div>
+              )}
             <div style={{ color: '#94a3b8', fontSize: '0.62rem' }}>
               {[
                 hud?.plateauStatus?.state === 'active' ? '3D都市モデル: Project PLATEAU (国土交通省)' : null,

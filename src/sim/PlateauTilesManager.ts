@@ -5,6 +5,7 @@ import { GLTFExtensionsPlugin } from '3d-tiles-renderer/three/plugins';
 import type {
   PlateauDatasetRef,
   RouteData,
+  RouteSample,
   ScenerySettings,
   TimeOfDay,
 } from '../types/sim';
@@ -28,6 +29,7 @@ export interface PlateauStatusSnapshot {
   state: 'idle' | 'loading' | 'active' | 'unavailable';
   activeBuildingTiles: number;
   activeExtraTiles: number;
+  sanitizedBuildingCount: number;
   muniCodes: string[];
   autoHeightCorrection: number;
   manualHeightOffset: number;
@@ -37,6 +39,281 @@ interface ManagedTileset {
   ref: PlateauDatasetRef;
   renderer: TilesRenderer;
   isDetailOnly: boolean;
+}
+
+interface RoadClearanceSeg {
+  ax: number;
+  az: number;
+  ay: number;
+  bx: number;
+  bz: number;
+  by: number;
+  clearanceW: number;
+}
+
+interface RoadSpatialIndex {
+  bucketSize: number;
+  buckets: Map<string, RoadClearanceSeg[]>;
+}
+
+function buildRoadSpatialIndex(samples: RouteSample[], extraMarginM: number): RoadSpatialIndex {
+  const bucketSize = 40;
+  const buckets = new Map<string, RoadClearanceSeg[]>();
+  const keyOf = (bx: number, bz: number) => `${bx},${bz}`;
+
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    const seg: RoadClearanceSeg = {
+      ax: a.x,
+      az: a.z,
+      ay: a.y ?? 0,
+      bx: b.x,
+      bz: b.z,
+      by: b.y ?? 0,
+      clearanceW: Math.max(a.roadWidth, b.roadWidth) * 0.5 + extraMarginM,
+    };
+    const pad = seg.clearanceW + 4;
+    const minBx = Math.floor((Math.min(seg.ax, seg.bx) - pad) / bucketSize);
+    const maxBx = Math.floor((Math.max(seg.ax, seg.bx) + pad) / bucketSize);
+    const minBz = Math.floor((Math.min(seg.az, seg.bz) - pad) / bucketSize);
+    const maxBz = Math.floor((Math.max(seg.az, seg.bz) + pad) / bucketSize);
+    for (let bz = minBz; bz <= maxBz; bz++) {
+      for (let bx = minBx; bx <= maxBx; bx++) {
+        const k = keyOf(bx, bz);
+        let list = buckets.get(k);
+        if (!list) {
+          list = [];
+          buckets.set(k, list);
+        }
+        list.push(seg);
+      }
+    }
+  }
+  return { bucketSize, buckets };
+}
+
+function isPointIntrudingRoad(
+  x: number,
+  y: number,
+  z: number,
+  index: RoadSpatialIndex,
+  maxVehicleClearanceH = 4.4,
+): boolean {
+  const bx = Math.floor(x / index.bucketSize);
+  const bz = Math.floor(z / index.bucketSize);
+  const segs = index.buckets.get(`${bx},${bz}`);
+  if (!segs) return false;
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const abx = seg.bx - seg.ax;
+    const abz = seg.bz - seg.az;
+    const lenSq = abx * abx + abz * abz;
+    const t =
+      lenSq > 1e-6
+        ? Math.max(0, Math.min(1, ((x - seg.ax) * abx + (z - seg.az) * abz) / lenSq))
+        : 0;
+    const px = seg.ax + abx * t;
+    const pz = seg.az + abz * t;
+    const dx = x - px;
+    const dz = z - pz;
+    if (dx * dx + dz * dz < seg.clearanceW * seg.clearanceW) {
+      const roadY = seg.ay + (seg.by - seg.ay) * t;
+      // Only flag geometry inside the drivable vertical envelope (preserve overhead bridges/decks > 4.4m!)
+      if (y < roadY + maxVehicleClearanceH && y > roadY - 2.5) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure, testable sanitizer for PLATEAU 3D Tiles building meshes.
+ * Removes ONLY the individual buildings (via `_BATCHID` / `_FEATURE_ID_0`) or triangles
+ * that physically intrude into the drivable carriageway envelope (height < roadY + 4.4m),
+ * while preserving valid roadside buildings and overhead bridges/decks.
+ *
+ * Returns the number of individual buildings (or triangle clusters) removed.
+ */
+export function sanitizeMeshRoadIntrusions(
+  mesh: THREE.Mesh,
+  samples: RouteSample[],
+  extraMarginM = 0.55,
+  precomputedIndex?: RoadSpatialIndex,
+): number {
+  if (!mesh.geometry || samples.length < 2) return 0;
+  const geo = mesh.geometry;
+  const posAttr = geo.getAttribute('position');
+  if (!posAttr || posAttr.count < 3) return 0;
+
+  mesh.updateMatrixWorld(true);
+  const index = precomputedIndex ?? buildRoadSpatialIndex(samples, extraMarginM);
+
+  // Fast broad-phase bounding box check against route spatial buckets
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  if (geo.boundingBox) {
+    const worldBox = geo.boundingBox.clone().applyMatrix4(mesh.matrixWorld);
+    const minBx = Math.floor(worldBox.min.x / index.bucketSize);
+    const maxBx = Math.floor(worldBox.max.x / index.bucketSize);
+    const minBz = Math.floor(worldBox.min.z / index.bucketSize);
+    const maxBz = Math.floor(worldBox.max.z / index.bucketSize);
+    let touchesAnyRoadBucket = false;
+    outer: for (let bz = minBz; bz <= maxBz; bz++) {
+      for (let bx = minBx; bx <= maxBx; bx++) {
+        if (index.buckets.has(`${bx},${bz}`)) {
+          touchesAnyRoadBucket = true;
+          break outer;
+        }
+      }
+    }
+    if (!touchesAnyRoadBucket) return 0;
+  }
+
+  const batchAttr =
+    (geo.getAttribute('_BATCHID') as THREE.BufferAttribute | undefined) ??
+    (geo.getAttribute('_batchid') as THREE.BufferAttribute | undefined) ??
+    (geo.getAttribute('_FEATURE_ID_0') as THREE.BufferAttribute | undefined);
+
+  const idxAttr = geo.getIndex();
+  const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
+  if (triCount === 0) return 0;
+
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  const vc = new THREE.Vector3();
+
+  const triIntrudes = (i0: number, i1: number, i2: number): boolean => {
+    va.fromBufferAttribute(posAttr, i0).applyMatrix4(mesh.matrixWorld);
+    vb.fromBufferAttribute(posAttr, i1).applyMatrix4(mesh.matrixWorld);
+    vc.fromBufferAttribute(posAttr, i2).applyMatrix4(mesh.matrixWorld);
+
+    // Check vertices, centroid, and edge midpoints so wide walls spanning across the road are also caught
+    if (isPointIntrudingRoad(va.x, va.y, va.z, index)) return true;
+    if (isPointIntrudingRoad(vb.x, vb.y, vb.z, index)) return true;
+    if (isPointIntrudingRoad(vc.x, vc.y, vc.z, index)) return true;
+    const cx = (va.x + vb.x + vc.x) / 3;
+    const cy = (va.y + vb.y + vc.y) / 3;
+    const cz = (va.z + vb.z + vc.z) / 3;
+    if (isPointIntrudingRoad(cx, cy, cz, index)) return true;
+    if (isPointIntrudingRoad((va.x + vb.x) * 0.5, (va.y + vb.y) * 0.5, (va.z + vb.z) * 0.5, index)) return true;
+    if (isPointIntrudingRoad((vb.x + vc.x) * 0.5, (vb.y + vc.y) * 0.5, (vb.z + vc.z) * 0.5, index)) return true;
+    if (isPointIntrudingRoad((vc.x + va.x) * 0.5, (vc.y + va.y) * 0.5, (vc.z + va.z) * 0.5, index)) return true;
+    return false;
+  };
+
+  if (batchAttr) {
+    // Pass 1: find all building batch IDs that intrude into the drivable carriageway
+    const intrudingBatchIds = new Set<number>();
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+      const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+      const bid = Math.round(batchAttr.getX(i0));
+      if (intrudingBatchIds.has(bid)) continue;
+      if (triIntrudes(i0, i1, i2)) {
+        intrudingBatchIds.add(bid);
+      }
+    }
+
+    if (intrudingBatchIds.size === 0) return 0;
+
+    // Pass 2: strip ALL triangles belonging to the intruding building IDs
+    if (idxAttr) {
+      const kept: number[] = [];
+      for (let t = 0; t < triCount; t++) {
+        const i0 = idxAttr.getX(t * 3);
+        const i1 = idxAttr.getX(t * 3 + 1);
+        const i2 = idxAttr.getX(t * 3 + 2);
+        const bid = Math.round(batchAttr.getX(i0));
+        if (!intrudingBatchIds.has(bid)) {
+          kept.push(i0, i1, i2);
+        }
+      }
+      geo.setIndex(kept);
+      geo.computeBoundingSphere();
+    } else {
+      for (let t = 0; t < triCount; t++) {
+        const i0 = t * 3;
+        const bid = Math.round(batchAttr.getX(i0));
+        if (intrudingBatchIds.has(bid)) {
+          // Collapse triangle to degenerate zero-area point
+          const px = posAttr.getX(i0);
+          const py = posAttr.getY(i0);
+          const pz = posAttr.getZ(i0);
+          posAttr.setXYZ(i0 + 1, px, py, pz);
+          posAttr.setXYZ(i0 + 2, px, py, pz);
+        }
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    return intrudingBatchIds.size;
+  }
+
+  // Fallback when mesh has no _BATCHID attribute: strip individual intruding triangles
+  let removedTris = 0;
+  if (idxAttr) {
+    const kept: number[] = [];
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idxAttr.getX(t * 3);
+      const i1 = idxAttr.getX(t * 3 + 1);
+      const i2 = idxAttr.getX(t * 3 + 2);
+      if (triIntrudes(i0, i1, i2)) {
+        removedTris++;
+      } else {
+        kept.push(i0, i1, i2);
+      }
+    }
+    if (removedTris > 0) {
+      geo.setIndex(kept);
+      geo.computeBoundingSphere();
+    }
+  } else {
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      if (triIntrudes(i0, i0 + 1, i0 + 2)) {
+        const px = posAttr.getX(i0);
+        const py = posAttr.getY(i0);
+        const pz = posAttr.getZ(i0);
+        posAttr.setXYZ(i0 + 1, px, py, pz);
+        posAttr.setXYZ(i0 + 2, px, py, pz);
+        removedTris++;
+      }
+    }
+    if (removedTris > 0) posAttr.needsUpdate = true;
+  }
+
+  return removedTris > 0 ? 1 : 0;
+}
+
+/**
+ * Compute a safe, non-cumulative height correction from flat roadside building bases only.
+ * Ignores hillside/cliff buildings so steep slopes (e.g. Yokohama Mitsuzawa) can NEVER
+ * pull the entire city upward into the air.
+ */
+export function computeFlatRoadsideHeightCorrection(
+  deltas: number[],
+): number | null {
+  if (deltas.length < 3) return null;
+  const sorted = [...deltas].sort((a, b) => a - b);
+  const q25 = sorted[Math.floor(sorted.length * 0.25)];
+  const median = sorted[Math.floor(sorted.length * 0.5)];
+  const q75 = sorted[Math.floor(sorted.length * 0.75)];
+  const iqr = q75 - q25;
+
+  // Normal residual DEM/geoid fine-tune (within +/-6.5m)
+  if (Math.abs(median) >= 0.45 && Math.abs(median) <= 6.5 && iqr <= 3.5) {
+    return median;
+  }
+
+  // Missing-geoid PLATEAU dataset detection (~30..45m jump with tight consensus across >= 8 flat buildings)
+  if (sorted.length >= 8 && Math.abs(median) >= 26.0 && Math.abs(median) <= 46.0 && iqr <= 4.0) {
+    return median;
+  }
+
+  return null;
 }
 
 /**
@@ -50,9 +327,15 @@ export class PlateauTilesManager {
   private readonly settings: ScenerySettings;
   private readonly timeOfDay: TimeOfDay;
   private readonly onBuildingsVisibleChange?: (visible: boolean) => void;
+  private readonly sampleTerrainHeight?: (x: number, z: number) => number | null;
+  private readonly isTerrainReady?: () => boolean;
+  private readonly onTilesChanged?: () => void;
 
   private readonly transformGroup = new THREE.Group();
   private readonly tilesets: ManagedTileset[] = [];
+  private readonly roadIndex: RoadSpatialIndex;
+  private readonly sanitizedScenes = new WeakSet<THREE.Object3D>();
+  private readonly pendingCalibrationScenes = new Set<THREE.Object3D>();
   private dracoLoader: DRACOLoader | null = null;
   private disposed = false;
 
@@ -62,9 +345,9 @@ export class PlateauTilesManager {
   private buildingsVisibleNotified = false;
   private hasNearbyBuildingTile = false;
   private autoHeightCorrection = 0;
-  private bestCalibrationDistSq = Infinity;
-  private calibrationAttempts = 0;
+  private calibrated = false;
   private manualHeightOffset: number;
+  private sanitizedBuildingCount = 0;
   private state: PlateauStatusSnapshot['state'] = 'idle';
   private muniCodes: string[] = [];
 
@@ -72,13 +355,22 @@ export class PlateauTilesManager {
     route: RouteData,
     settings: ScenerySettings,
     timeOfDay: TimeOfDay,
-    onBuildingsVisibleChange?: (visible: boolean) => void,
+    options?: {
+      onBuildingsVisibleChange?: (visible: boolean) => void;
+      sampleTerrainHeight?: (x: number, z: number) => number | null;
+      isTerrainReady?: () => boolean;
+      onTilesChanged?: () => void;
+    },
   ) {
     this.route = route;
     this.settings = settings;
     this.timeOfDay = timeOfDay;
     this.manualHeightOffset = settings.plateauHeightOffset ?? 0;
-    this.onBuildingsVisibleChange = onBuildingsVisibleChange;
+    this.onBuildingsVisibleChange = options?.onBuildingsVisibleChange;
+    this.sampleTerrainHeight = options?.sampleTerrainHeight;
+    this.isTerrainReady = options?.isTerrainReady;
+    this.onTilesChanged = options?.onTilesChanged;
+    this.roadIndex = buildRoadSpatialIndex(route.samples, 0.55);
 
     this.transformGroup.matrixAutoUpdate = false;
     this.updateTransformMatrix();
@@ -106,9 +398,23 @@ export class PlateauTilesManager {
     void this.initTilesets();
   }
 
+  public onTerrainReady(): void {
+    if (this.disposed || this.calibrated || this.pendingCalibrationScenes.size === 0) return;
+    this.group.updateMatrixWorld(true);
+    this.transformGroup.updateMatrixWorld(true);
+    for (const modelScene of this.pendingCalibrationScenes) {
+      if (this.calibrated) break;
+      if (!modelScene.parent) continue;
+      modelScene.updateMatrixWorld(true);
+      this.tryCalibrateFromFlatRoadside(modelScene);
+    }
+    this.pendingCalibrationScenes.clear();
+  }
+
   public setManualHeightOffset(offsetMeters: number): void {
     this.manualHeightOffset = Math.max(-50, Math.min(50, Math.round(offsetMeters * 2) / 2));
     this.updateTransformMatrix();
+    this.onTilesChanged?.();
   }
 
   public adjustManualHeightOffset(deltaMeters: number): number {
@@ -163,10 +469,17 @@ export class PlateauTilesManager {
       state: this.state,
       activeBuildingTiles,
       activeExtraTiles,
+      sanitizedBuildingCount: this.sanitizedBuildingCount,
       muniCodes: this.muniCodes,
       autoHeightCorrection: this.autoHeightCorrection,
       manualHeightOffset: this.manualHeightOffset,
     };
+  }
+
+  public getBuildingGroups(): THREE.Object3D[] {
+    return this.tilesets
+      .filter((t) => t.ref.featureType === 'bldg')
+      .map((t) => t.renderer.group);
   }
 
   private updateTransformMatrix(): void {
@@ -185,7 +498,6 @@ export class PlateauTilesManager {
   private async initTilesets(): Promise<void> {
     let selected = selectPlateauDatasetsForSettings(this.route.plateauDatasets, this.settings);
 
-    // If the route came from an older cache or plateauDatasets wasn't resolved yet, resolve now
     if (selected.length === 0) {
       const resolved = await resolvePlateauDatasetsForRoute(this.route.samples, {
         preset: this.settings.preset,
@@ -222,7 +534,6 @@ export class PlateauTilesManager {
         }),
       );
 
-      // Share LRU cache & download/parse queues across all tilesets to cap VRAM & avoid stalls
       if (sharedLead) {
         tr.lruCache = sharedLead.lruCache;
         tr.downloadQueue = sharedLead.downloadQueue;
@@ -233,7 +544,6 @@ export class PlateauTilesManager {
         sharedLead = tr;
       }
 
-      // Performance tuning: throttle per-frame tile parsing to keep driving 60 FPS smooth
       tr.errorTarget = ref.featureType === 'bldg' ? (isUltra ? 8 : 13) : 14;
       tr.loadSiblings = false;
       tr.maxTilesProcessed = isUltra ? 24 : 14;
@@ -245,14 +555,13 @@ export class PlateauTilesManager {
         this.styleLoadedTile(modelScene, isDetailOnly);
       });
 
-      // Calibrate height once a building tile is actually parented into transformGroup & visible in world space!
       tr.addEventListener('tile-visibility-change', ({ scene: modelScene, visible }) => {
         if (this.disposed || !visible || ref.featureType !== 'bldg' || !modelScene) return;
-        this.inspectVisibleBuildingTile(modelScene);
+        this.processVisibleBuildingTile(modelScene);
       });
 
       tr.addEventListener('load-error', () => {
-        // Silently tolerate individual tile network timeouts/404s; OSM fallback stays active if needed
+        // Silently tolerate individual tile network timeouts/404s
       });
 
       if (this.camera && this.webglRenderer) {
@@ -284,7 +593,6 @@ export class PlateauTilesManager {
             (mat as THREE.MeshStandardMaterial).fog = true;
           }
           if (mat instanceof THREE.MeshStandardMaterial) {
-            // Avoid overly plastic/metallic sheen on untextured PLATEAU CityGML materials
             mat.roughness = Math.max(mat.roughness, 0.78);
             mat.metalness = Math.min(mat.metalness, 0.15);
             if (isNight) {
@@ -301,12 +609,12 @@ export class PlateauTilesManager {
   }
 
   /**
-   * Inspect a visible PLATEAU building tile in local EUS world space:
-   * 1) Confirm it is near the route corridor before hiding OSM fallback buildings.
-   * 2) Compare per-mesh ground contact heights against nearest road samples and apply
-   *    auto-calibration (handles datum/geoid/DEM drift up to +/-65 m).
+   * Process a newly visible PLATEAU building tile in local EUS world space:
+   * 1) Calibrate height once using FLAT roadside buildings only (never hillside/cliff buildings!).
+   * 2) Sanitize & strip any individual building (`_BATCHID`) that physically intrudes into the road.
+   * 3) Notify listeners for live scene integrity auditing.
    */
-  private inspectVisibleBuildingTile(modelScene: THREE.Object3D): void {
+  private processVisibleBuildingTile(modelScene: THREE.Object3D): void {
     if (this.route.samples.length === 0) return;
 
     this.group.updateMatrixWorld(true);
@@ -316,30 +624,60 @@ export class PlateauTilesManager {
     const worldBox = new THREE.Box3().setFromObject(modelScene);
     if (worldBox.isEmpty()) return;
 
-    const tileCenter = new THREE.Vector3();
-    worldBox.getCenter(tileCenter);
-
-    let tileBestDistSq = Infinity;
+    // Check AABB proximity (not just tileCenter) so large 500m tiles overlapping the road are handled accurately
+    let nearRoute = false;
+    const expandNear = 120;
     for (let i = 0; i < this.route.samples.length; i += 3) {
       const s = this.route.samples[i];
-      const dx = tileCenter.x - s.x;
-      const dz = tileCenter.z - s.z;
-      const dSq = dx * dx + dz * dz;
-      if (dSq < tileBestDistSq) tileBestDistSq = dSq;
+      if (
+        s.x >= worldBox.min.x - expandNear &&
+        s.x <= worldBox.max.x + expandNear &&
+        s.z >= worldBox.min.z - expandNear &&
+        s.z <= worldBox.max.z + expandNear
+      ) {
+        nearRoute = true;
+        break;
+      }
     }
 
-    // Mark nearby buildings active only if the tile overlaps within 240m of the route
-    if (tileBestDistSq <= 240 * 240) {
+    if (nearRoute) {
       this.hasNearbyBuildingTile = true;
     }
 
-    // Refine vertical calibration up to 3 times using the closest building tiles to the route
-    if (this.calibrationAttempts >= 3 && tileBestDistSq >= this.bestCalibrationDistSq) return;
-    if (tileBestDistSq > 220 * 220) return;
+    // Step 1: One-shot non-cumulative height calibration from flat roadside buildings only.
+    // Wait until GSI DEM terrain has settled so steep hillsides aren't mistaken for flat ground.
+    if (!this.calibrated && nearRoute) {
+      if (this.isTerrainReady && !this.isTerrainReady()) {
+        this.pendingCalibrationScenes.add(modelScene);
+      } else {
+        this.tryCalibrateFromFlatRoadside(modelScene);
+      }
+    }
 
-    // Bin vertex bottoms into 8m XZ cells within 55m of the road so even a single batched
-    // b3dm mesh spanning a 250m hillside compares each building's base against its adjacent road!
-    const cellBottoms = new Map<string, { minY: number; roadY: number }>();
+    // Step 2: Strip any PLATEAU building intruding into the drivable carriageway (once per tile scene).
+    // sanitizeMeshRoadIntrusions already performs an O(1) broad-phase AABB vs road-bucket check.
+    if (!this.sanitizedScenes.has(modelScene)) {
+      this.sanitizedScenes.add(modelScene);
+      let removedHere = 0;
+      modelScene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          removedHere += sanitizeMeshRoadIntrusions(
+            obj,
+            this.route.samples,
+            0.55,
+            this.roadIndex,
+          );
+        }
+      });
+      if (removedHere > 0) {
+        this.sanitizedBuildingCount += removedHere;
+      }
+      this.onTilesChanged?.();
+    }
+  }
+
+  private tryCalibrateFromFlatRoadside(modelScene: THREE.Object3D): void {
+    const cellBottoms = new Map<string, { minY: number; groundY: number }>();
     const vPos = new THREE.Vector3();
 
     modelScene.traverse((obj) => {
@@ -353,7 +691,7 @@ export class PlateauTilesManager {
         if (!Number.isFinite(vPos.y)) continue;
 
         let nearDistSq = Infinity;
-        let nearY = 0;
+        let nearRoadY = 0;
         for (let si = 0; si < this.route.samples.length; si += 2) {
           const s = this.route.samples[si];
           const dx = vPos.x - s.x;
@@ -361,36 +699,40 @@ export class PlateauTilesManager {
           const dSq = dx * dx + dz * dz;
           if (dSq < nearDistSq) {
             nearDistSq = dSq;
-            nearY = s.y ?? 0;
+            nearRoadY = s.y ?? 0;
           }
         }
-        if (nearDistSq > 55 * 55) continue;
+
+        // Only consider immediate roadside strip (8m..32m from road centerline)
+        if (nearDistSq < 8 * 8 || nearDistSq > 32 * 32) continue;
+
+        // CRITICAL: Exclude hillside / cliff buildings! Only calibrate off buildings on flat ground near road level.
+        const terrainY = this.sampleTerrainHeight ? this.sampleTerrainHeight(vPos.x, vPos.z) : null;
+        if (terrainY !== null && Math.abs(terrainY - nearRoadY) > 2.2) {
+          continue;
+        }
+        const refGroundY = terrainY !== null ? Math.max(nearRoadY - 0.5, terrainY) : nearRoadY;
 
         const key = `${Math.floor(vPos.x / 8)},${Math.floor(vPos.z / 8)}`;
         const prev = cellBottoms.get(key);
         if (!prev || vPos.y < prev.minY) {
-          cellBottoms.set(key, { minY: vPos.y, roadY: nearY });
+          cellBottoms.set(key, { minY: vPos.y, groundY: refGroundY });
         }
       }
     });
 
-    if (cellBottoms.size === 0) return;
     const deltas: number[] = [];
     for (const c of cellBottoms.values()) {
-      deltas.push(c.roadY - c.minY);
-    }
-    deltas.sort((a, b) => a - b);
-    // Use median delta across roadside building bases
-    const medianDelta = deltas[Math.floor(deltas.length * 0.5)];
-
-    this.calibrationAttempts++;
-    if (tileBestDistSq < this.bestCalibrationDistSq) {
-      this.bestCalibrationDistSq = tileBestDistSq;
+      deltas.push(c.groundY - c.minY);
     }
 
-    if (Math.abs(medianDelta) >= 0.45 && Math.abs(medianDelta) <= 65.0) {
-      this.autoHeightCorrection += medianDelta;
+    const correction = computeFlatRoadsideHeightCorrection(deltas);
+    if (correction !== null) {
+      this.calibrated = true;
+      // Non-cumulative: compute from clean baseline (autoHeightCorrection starts at 0)
+      this.autoHeightCorrection = correction;
       this.updateTransformMatrix();
+      modelScene.updateMatrixWorld(true);
     }
   }
 

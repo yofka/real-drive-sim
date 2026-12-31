@@ -1,35 +1,71 @@
 import type { GeoPoint, RouteSample } from '../types/sim';
 
-const EARTH_RADIUS_M = 6378137;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
+const WGS84_A = 6378137.0;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2 - WGS84_F);
 
 /**
- * Project WGS84 (lat, lng) into Three.js XZ plane (meters).
+ * Exact WGS84 local radii of curvature at latitude `latRad`:
+ * - M (meridional radius, N-S): ~6,357,175 m at 35.6°N (vs equatorial 6,378,137 m, eliminating 3.33 m/km drift!)
+ * - N (prime vertical radius, E-W): ~6,385,375 m at 35.6°N
+ */
+function wgs84LocalRadii(latRad: number): { M: number; N: number } {
+  const sinLat = Math.sin(latRad);
+  const denom = 1 - WGS84_E2 * sinLat * sinLat;
+  const sqrtDenom = Math.sqrt(denom);
+  return {
+    M: (WGS84_A * (1 - WGS84_E2)) / (denom * sqrtDenom),
+    N: WGS84_A / sqrtDenom,
+  };
+}
+
+/**
+ * Project WGS84 (lat, lng) into Three.js XZ plane (meters) using the EXACT same
+ * WGS84 ECEF -> local EUS tangent-plane basis as PLATEAU 3D Tiles.
+ * Eliminates both equatorial-sphere N-S drift (3.33 m/km) and meridian convergence error.
  * +X = East, -Z = North, +Z = South.
  */
 export function geoToLocalXZ(point: GeoPoint, origin: GeoPoint): { x: number; z: number } {
-  const latRad = origin.lat * DEG_TO_RAD;
-  const dLat = (point.lat - origin.lat) * DEG_TO_RAD;
-  const dLng = (point.lng - origin.lng) * DEG_TO_RAD;
-  const x = dLng * Math.cos(latRad) * EARTH_RADIUS_M;
-  const z = -dLat * EARTH_RADIUS_M;
+  const phi = origin.lat * DEG_TO_RAD;
+  const lam = origin.lng * DEG_TO_RAD;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const sinLam = Math.sin(lam);
+  const cosLam = Math.cos(lam);
+
+  const p = geodeticToEcef(point.lat, point.lng, 0);
+  const o = geodeticToEcef(origin.lat, origin.lng, 0);
+  const dx = p.x - o.x;
+  const dy = p.y - o.y;
+  const dz = p.z - o.z;
+
+  const x = -sinLam * dx + cosLam * dy;
+  const z = sinPhi * cosLam * dx + sinPhi * sinLam * dy - cosPhi * dz;
   return { x, z };
 }
 
 /**
- * Inverse projection from Three.js XZ meters back to WGS84 (lat, lng).
+ * Inverse projection from Three.js XZ meters back to WGS84 (lat, lng),
+ * matching `geoToLocalXZ` to sub-millimeter precision across multi-kilometer routes.
  */
 export function localXZToGeo(x: number, z: number, origin: GeoPoint): GeoPoint {
   const latRad = origin.lat * DEG_TO_RAD;
-  const lat = origin.lat + (-z / EARTH_RADIUS_M) * RAD_TO_DEG;
-  const lng = origin.lng + (x / (EARTH_RADIUS_M * Math.cos(latRad))) * RAD_TO_DEG;
+  const { M, N } = wgs84LocalRadii(latRad);
+  let lat = origin.lat + (-z / M) * RAD_TO_DEG;
+  let lng = origin.lng + (x / (N * Math.cos(latRad))) * RAD_TO_DEG;
+
+  for (let iter = 0; iter < 2; iter++) {
+    const cur = geoToLocalXZ({ lat, lng }, origin);
+    const errX = x - cur.x;
+    const errZ = z - cur.z;
+    if (Math.abs(errX) < 1e-6 && Math.abs(errZ) < 1e-6) break;
+    lat += (-errZ / M) * RAD_TO_DEG;
+    lng += (errX / (N * Math.cos(lat * DEG_TO_RAD))) * RAD_TO_DEG;
+  }
   return { lat, lng };
 }
-
-const WGS84_A = 6378137.0;
-const WGS84_F = 1 / 298.257223563;
-const WGS84_E2 = WGS84_F * (2 - WGS84_F);
 
 /**
  * Convert WGS84 geodetic (lat deg, lng deg, ellipsoidal height meters) to ECEF XYZ (meters).

@@ -1,4 +1,5 @@
 import type { RouteSample } from '../types/sim';
+import { fetchGsiDemSampler } from './terrainTileService';
 
 const MAX_GRADE = 0.14; // Cap extreme DEM glitches at 14% (steepest Yokohama residential hills)
 
@@ -33,10 +34,10 @@ export function applyElevationProfile(
     rawY[i] = elev - baseElev;
   }
 
-  // 2. Multi-pass moving average smoothing (removes DEM 30m staircase jitter while keeping real hills!)
+  // 2. Multi-pass moving average smoothing (removes DEM staircase jitter while preserving true hill profile)
   let curr = rawY;
-  const passes = 3;
-  const halfWin = 4; // ~32m smoothing window at 4m sample spacing
+  const passes = 2;
+  const halfWin = 3; // ~24m smoothing window at 4m sample spacing
   for (let p = 0; p < passes; p++) {
     const next = new Float64Array(curr.length);
     for (let i = 0; i < curr.length; i++) {
@@ -106,18 +107,69 @@ export function applySyntheticYokohamaHills(samples: RouteSample[]): void {
 export interface ElevationEnrichResult {
   ok: boolean;
   originElevationMeters?: number;
+  source?: 'gsi_dem_tiles' | 'open_meteo' | 'gsi_api';
 }
 
 /**
  * Fetch real-world elevation (DEM) along an OSM route using free, API-key-free services:
- * 1) Open-Meteo Elevation API (single batch request for up to 80 points, CORS-enabled)
- * 2) GSI Japan Elevation API fallback (up to 14 key stations)
+ * 1) Primary: GSI Japan 5m/10m DEM PNG tiles (exact same elevation source as PLATEAU 3D City Models!)
+ * 2) Secondary: Open-Meteo Elevation API (batch up to 80 points)
+ * 3) Fallback: GSI Japan single-point Elevation API
  */
 export async function enrichRouteWithRealElevation(
   samples: RouteSample[],
   onProgress?: (msg: string) => void,
 ): Promise<ElevationEnrichResult> {
   if (samples.length < 2) return { ok: false };
+
+  onProgress?.('国土地理院 5m/10m 標高データから実ルートの坂道を取得中...');
+
+  // 1. Primary: GSI DEM 5m/10m PNG tiles (unified datum with 3D terrain & PLATEAU!)
+  try {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (const s of samples) {
+      if (s.lat < minLat) minLat = s.lat;
+      if (s.lat > maxLat) maxLat = s.lat;
+      if (s.lng < minLng) minLng = s.lng;
+      if (s.lng > maxLng) maxLng = s.lng;
+    }
+    const pad = 0.001;
+    const demSampler = await fetchGsiDemSampler({
+      minLat: minLat - pad,
+      maxLat: maxLat + pad,
+      minLng: minLng - pad,
+      maxLng: maxLng + pad,
+    });
+    if (demSampler) {
+      const maxGsiStations = Math.min(160, samples.length);
+      const validS: number[] = [];
+      const validE: number[] = [];
+      for (let i = 0; i < maxGsiStations; i++) {
+        const idx = Math.round((i / (maxGsiStations - 1)) * (samples.length - 1));
+        const p = samples[idx];
+        const h = demSampler.sampleElevation(p.lat, p.lng);
+        if (h !== null && Number.isFinite(h)) {
+          if (validS.length === 0 || validS[validS.length - 1] !== p.s) {
+            validS.push(p.s);
+            validE.push(h);
+          }
+        }
+      }
+      if (validS.length >= Math.max(4, Math.floor(maxGsiStations * 0.6))) {
+        const originElev = applyElevationProfile(samples, validS, validE);
+        return {
+          ok: true,
+          originElevationMeters: originElev ?? undefined,
+          source: 'gsi_dem_tiles',
+        };
+      }
+    }
+  } catch {
+    // Fall through to Open-Meteo
+  }
 
   const maxStations = Math.min(80, Math.max(12, Math.ceil(samples.length / 8)));
   const indices: number[] = [];
@@ -132,9 +184,7 @@ export async function enrichRouteWithRealElevation(
   const lats = indices.map((i) => samples[i].lat.toFixed(5));
   const lngs = indices.map((i) => samples[i].lng.toFixed(5));
 
-  onProgress?.('実ルートの標高・坂道（アップダウン）データを取得中...');
-
-  // 1. Primary: Open-Meteo Elevation API (free, no API key, batch up to 100 coords)
+  // 2. Secondary: Open-Meteo Elevation API (free, no API key, batch up to 100 coords)
   try {
     const url = `https://api.open-meteo.com/v1/elevation?latitude=${lats.join(',')}&longitude=${lngs.join(',')}`;
     const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -145,14 +195,18 @@ export async function enrichRouteWithRealElevation(
           Number.isFinite(v) ? v : data.elevation![Math.max(0, idx - 1)] ?? 0,
         );
         const originElev = applyElevationProfile(samples, stationS, clean);
-        return { ok: true, originElevationMeters: originElev ?? undefined };
+        return {
+          ok: true,
+          originElevationMeters: originElev ?? undefined,
+          source: 'open_meteo',
+        };
       }
     }
   } catch {
     // Fall through to GSI Elevation API
   }
 
-  // 2. Fallback: GSI Japan DEM API on up to 14 key stations
+  // 3. Fallback: GSI Japan DEM API on up to 14 key stations
   try {
     const gsiCount = Math.min(14, indices.length);
     const gsiIdx: number[] = [];
@@ -181,7 +235,11 @@ export async function enrichRouteWithRealElevation(
     });
     if (validS.length >= 2) {
       const originElev = applyElevationProfile(samples, validS, validE);
-      return { ok: true, originElevationMeters: originElev ?? undefined };
+      return {
+        ok: true,
+        originElevationMeters: originElev ?? undefined,
+        source: 'gsi_api',
+      };
     }
   } catch {
     // Leave flat if completely offline
