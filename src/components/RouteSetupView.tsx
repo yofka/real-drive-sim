@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  DEFAULT_TTS_SETTINGS,
   VEHICLE_SPECS,
   type GeoPoint,
   type RouteData,
@@ -26,6 +27,7 @@ import {
   type VehicleClassId,
   type WeatherMode,
 } from '../types/sim';
+import { IrodoriTtsSettingsPanel } from './IrodoriTtsSettingsPanel';
 import {
   buildStreetViewUrl,
   deleteFavoriteRoute,
@@ -807,6 +809,11 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
               ナビ本番モード（AI教官OFF・スマホナビの地図と声だけで走る）
             </button>
           </div>
+
+          <IrodoriTtsSettingsPanel
+            settings={config.ttsSettings ?? DEFAULT_TTS_SETTINGS}
+            onChange={(ttsSettings) => onChangeConfig({ ...config, ttsSettings })}
+          />
         </div>
 
         <div className="setup-footer">

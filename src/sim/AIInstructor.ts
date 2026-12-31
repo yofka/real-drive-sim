@@ -5,6 +5,7 @@ import type {
   TrafficAgent,
   VehicleState,
 } from '../types/sim';
+import type { SpeechService } from './SpeechService';
 
 export interface CoachMessage {
   id: number;
@@ -14,14 +15,15 @@ export interface CoachMessage {
 }
 
 /**
- * AI Driving Instructor using browser Web Speech API (ja-JP) with subtitles.
- * Supports proactive 'assist' mode for paper drivers and quiet 'exam' mode.
+ * AI Driving Instructor using SpeechService (Irodori TTS Server or browser Web Speech API)
+ * with subtitles. Supports proactive 'assist' mode for paper drivers and quiet 'exam' mode.
  */
 export class AIInstructor {
   private mode: CoachingMode;
   private voiceEnabled: boolean;
   private voiceRate: number;
   private onMessage: (msg: CoachMessage) => void;
+  private speech?: SpeechService;
   private announcedIds = new Set<string>();
   private lastSpokenAt = -10;
   private seq = 1;
@@ -31,17 +33,23 @@ export class AIInstructor {
     voiceEnabled: boolean,
     voiceRate: number,
     onMessage: (msg: CoachMessage) => void,
+    speech?: SpeechService,
   ) {
     this.mode = mode;
     this.voiceEnabled = voiceEnabled;
     this.voiceRate = voiceRate;
     this.onMessage = onMessage;
+    this.speech = speech;
   }
 
   public setVoiceEnabled(enabled: boolean): void {
     this.voiceEnabled = enabled;
-    if (!enabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    if (!enabled) {
+      if (this.speech) {
+        this.speech.stopRole('instructor');
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
     }
   }
 
@@ -57,7 +65,24 @@ export class AIInstructor {
       timestamp: Date.now(),
     });
 
-    if (!this.voiceEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (!this.voiceEnabled) {
+      return;
+    }
+
+    if (this.speech) {
+      this.speech.speak({
+        text,
+        role: 'instructor',
+        tone,
+        rate: this.voiceRate,
+        pitch: 1.0,
+        volume: 0.9,
+        force,
+      });
+      return;
+    }
+
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       return;
     }
 
@@ -77,7 +102,9 @@ export class AIInstructor {
   }
 
   public stop(): void {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (this.speech) {
+      this.speech.stopRole('instructor');
+    } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
   }

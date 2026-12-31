@@ -1845,3 +1845,138 @@ input[type='range'] {
   flex-direction: column;
   gap: 5px;
 }
+
+/* Irodori TTS Server Integration Panel */
+.tts-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--sign-blue-soft);
+  color: var(--sign-blue);
+  border: 1px solid rgba(14, 91, 181, 0.25);
+}
+
+.irodori-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.irodori-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.irodori-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.irodori-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.btn-link-mini {
+  border: none;
+  background: transparent;
+  color: var(--sign-blue);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 2px 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.btn-link-mini:hover {
+  text-decoration: underline;
+}
+
+.irodori-voice-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.irodori-status {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  word-break: break-word;
+}
+
+.irodori-status.ok {
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #047857;
+}
+
+.irodori-status.error {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #b91c1c;
+}
+
+.irodori-guide {
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 8px;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.irodori-guide summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--sign-blue);
+  user-select: none;
+}
+
+.irodori-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.irodori-cmd-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.irodori-code {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+@keyframes irodori-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-icon {
+  animation: irodori-spin 0.9s linear infinite;
+}
+
