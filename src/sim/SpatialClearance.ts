@@ -73,7 +73,8 @@ export function computeSpatialClearance(
       a.kind === 'oncoming_car' ||
       a.kind === 'parked_car' ||
       a.kind === 'parked_truck' ||
-      a.kind === 'lead_car';
+      a.kind === 'lead_car' ||
+      a.kind === 'rear_car';
     const mirrorPenalty =
       OWN_MIRROR_PROTRUSION_M + (otherHasMirrors ? OTHER_CAR_MIRROR_PROTRUSION_M : 0);
     const mirrorGapM = bodyGapM - mirrorPenalty;
@@ -94,7 +95,9 @@ export function computeSpatialClearance(
                 ? '自転車'
                 : a.kind === 'lead_car'
                   ? '前走車'
-                  : '歩行者';
+                  : a.kind === 'rear_car'
+                    ? '後続・並走車'
+                    : '歩行者';
 
       const isVulnerable = a.kind === 'cyclist' || a.kind === 'pedestrian' || a.kind === 'student';
       const severity: NearbyClearanceInfo['severity'] = isVulnerable

@@ -49,7 +49,12 @@ export function createAgentVisual(agent: TrafficAgent, isRain: boolean): AgentVi
     return { group, hazardMat };
   }
 
-  if (agent.kind === 'parked_car' || agent.kind === 'oncoming_car' || agent.kind === 'lead_car') {
+  if (
+    agent.kind === 'parked_car' ||
+    agent.kind === 'oncoming_car' ||
+    agent.kind === 'lead_car' ||
+    agent.kind === 'rear_car'
+  ) {
     const bodyMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(agent.color),
       roughness: 0.35,

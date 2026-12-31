@@ -267,7 +267,15 @@ export interface VehicleState {
   wheelSteerVisual: number; // steering wheel radians
 }
 
-export type AgentKind = 'parked_car' | 'parked_truck' | 'cyclist' | 'pedestrian' | 'student' | 'oncoming_car' | 'lead_car';
+export type AgentKind =
+  | 'parked_car'
+  | 'parked_truck'
+  | 'cyclist'
+  | 'pedestrian'
+  | 'student'
+  | 'oncoming_car'
+  | 'lead_car'
+  | 'rear_car';
 
 export type PedestrianIntent =
   | 'assertive_cross'

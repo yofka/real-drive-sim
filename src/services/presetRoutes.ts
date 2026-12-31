@@ -404,10 +404,10 @@ export function buildPresetCommuteRoute(): RouteData {
     { length: 540, turnDeltaDeg: 18, roadWidth: 7.2, lanes: 2, speedLimit: 40, category: 'shopping', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '商店街中央 信号', description: '路駐トラックを避けて膨らむ自転車に要注意。' } },
     { length: 560, turnDeltaDeg: -75, roadWidth: 7.6, lanes: 2, speedLimit: 40, category: 'shopping', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'turn_left', label: '商店街出口 左折', description: '左折前の30mウインカーと左ミラー巻き込み確認。' } },
 
-    // Chapter 3: 4-lane Arterial road & right turn (~3.2km)
-    { length: 780, turnDeltaDeg: 0, roadWidth: 11.2, lanes: 4, speedLimit: 50, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '幹線道路合流 信号', description: '制限速度50km/h。前走車との車間2秒を意識。' } },
-    { length: 820, turnDeltaDeg: 15, roadWidth: 11.2, lanes: 4, speedLimit: 50, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '中央大通り 信号交差点', description: '青信号の変わり目・急ブレーキに注意。' } },
-    { length: 760, turnDeltaDeg: -18, roadWidth: 11.0, lanes: 4, speedLimit: 50, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '公園前 信号交差点', description: '前走車の急なハザード停車に備えて車間確保。' } },
+    // Chapter 3: 4-lane & 6-lane Arterial road & right turn (~3.2km)
+    { length: 780, turnDeltaDeg: 0, roadWidth: 12.8, lanes: 4, speedLimit: 50, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '幹線道路合流 信号（片側2車線）', description: '制限速度50km/h。前走車との車間2秒・ミラー確認を意識。' } },
+    { length: 820, turnDeltaDeg: 15, roadWidth: 18.4, lanes: 6, speedLimit: 60, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '中央大通り 信号交差点（片側3車線）', description: '左右車線の後続車に注意して安全に車線変更しましょう。' } },
+    { length: 760, turnDeltaDeg: -18, roadWidth: 12.8, lanes: 4, speedLimit: 50, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'traffic_signal', label: '公園前 信号交差点', description: '右折前に早めに右折レーンへ進入しましょう。' } },
     { length: 520, turnDeltaDeg: 90, roadWidth: 8.0, lanes: 2, speedLimit: 40, category: 'arterial', yellowCenterLine: true, hasSidewalk: true, featureAtStart: { kind: 'turn_right', label: '高校方面へ右折（対向車注意）', description: '対向直進車とバイクが切れるまで交差点中央手前で待機。' } },
 
     // Chapter 4: High School approach & school zone (~2.1km)

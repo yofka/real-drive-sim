@@ -514,6 +514,7 @@ export class SimEngine {
         agent.kind === 'parked_truck' ||
         agent.kind === 'oncoming_car' ||
         agent.kind === 'lead_car' ||
+        agent.kind === 'rear_car' ||
         agent.kind === 'cyclist';
 
       vis.group.position.set(agent.x, ay, agent.z);

@@ -382,4 +382,39 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(sawDartCyclist).toBe(true);
     expect(dartMovedRight).toBe(true);
   });
+
+  it('keeps same-direction rear cars at a safe following gap behind the player', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const rear: TrafficAgent = {
+      id: 'rear_test',
+      kind: 'rear_car',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 120,
+      d: -1.4,
+      homeD: -1.4,
+      speed: 10.0,
+      targetSpeed: 10.0,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#64748b',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [rear];
+
+    // Player is cruising slowly at 2.0 m/s just 10m ahead in the same lane
+    for (let i = 0; i < 20; i++) {
+      traffic.step(0.05, i * 0.05, makePlayer(130, -1.4, 2.0));
+    }
+    expect(rear.state).toBe('yielding');
+    expect(rear.speed).toBeLessThan(6.0);
+  });
 });

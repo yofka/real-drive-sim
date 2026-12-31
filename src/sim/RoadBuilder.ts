@@ -97,6 +97,49 @@ function createZebraTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createArrowTexture(kind: 'straight' | 'left' | 'right'): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 128, 256);
+  ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)';
+  ctx.lineWidth = 18;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (kind === 'straight') {
+    ctx.beginPath();
+    ctx.moveTo(64, 224);
+    ctx.lineTo(64, 58);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(64, 22);
+    ctx.lineTo(30, 80);
+    ctx.lineTo(98, 80);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    const dir = kind === 'right' ? 1 : -1;
+    ctx.beginPath();
+    ctx.moveTo(64, 224);
+    ctx.lineTo(64, 120);
+    ctx.quadraticCurveTo(64, 78, 64 + dir * 32, 78);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(64 + dir * 52, 78);
+    ctx.lineTo(64 + dir * 18, 44);
+    ctx.lineTo(64 + dir * 18, 112);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function buildRibbonGeometry(
   samples: RouteSample[],
   offsetLeftFn: (s: RouteSample) => number,
@@ -263,12 +306,26 @@ export class RoadBuilder {
         this.group.add(new THREE.Mesh(segGeo, whiteMat));
       }
 
-      // 4-lane divider dashed lines
-      if (a.lanes >= 4 && Math.floor(a.s / 6) % 2 === 0) {
-        const lDiv = buildRibbonGeometry([a, b], (s) => -s.roadWidth * 0.25 - 0.07, (s) => -s.roadWidth * 0.25 + 0.07, 0.036);
-        const rDiv = buildRibbonGeometry([a, b], (s) => s.roadWidth * 0.25 - 0.07, (s) => s.roadWidth * 0.25 + 0.07, 0.036);
-        this.group.add(new THREE.Mesh(lDiv, whiteMat));
-        this.group.add(new THREE.Mesh(rDiv, whiteMat));
+      // Multi-lane divider dashed lines (supports 片側2車線 = 4 lanes AND 片側3車線 = 6 lanes!)
+      const lanesPerDir = Math.floor(a.lanes / 2);
+      if (lanesPerDir >= 2 && Math.floor(a.s / 6) % 2 === 0) {
+        for (let k = 1; k < lanesPerDir; k++) {
+          const frac = k / lanesPerDir;
+          const lDiv = buildRibbonGeometry(
+            [a, b],
+            (s) => -s.roadWidth * 0.5 * frac - 0.07,
+            (s) => -s.roadWidth * 0.5 * frac + 0.07,
+            0.036,
+          );
+          const rDiv = buildRibbonGeometry(
+            [a, b],
+            (s) => s.roadWidth * 0.5 * frac - 0.07,
+            (s) => s.roadWidth * 0.5 * frac + 0.07,
+            0.036,
+          );
+          this.group.add(new THREE.Mesh(lDiv, whiteMat));
+          this.group.add(new THREE.Mesh(rDiv, whiteMat));
+        }
       }
     }
   }
@@ -354,7 +411,12 @@ export class RoadBuilder {
       transparent: true,
       side: THREE.DoubleSide,
     });
-    const crossRoadMat = new THREE.MeshStandardMaterial({ color: 0x353b44, roughness: 0.9 });
+    const crossRoadMat = new THREE.MeshStandardMaterial({ color: 0x3f454e, roughness: 0.9 });
+    const crossSidewalkMat = new THREE.MeshStandardMaterial({ color: 0xbec5ce, roughness: 0.92 });
+    const yellowLineMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+    const straightArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('straight'), transparent: true });
+    const leftArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('left'), transparent: true });
+    const rightArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('right'), transparent: true });
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.35, roughness: 0.5 });
 
     for (let idx = 0; idx < features.length; idx++) {
@@ -373,11 +435,101 @@ export class RoadBuilder {
       anchor.rotation.set(Math.atan(nearest.grade ?? 0), -f.heading, 0);
 
       if (f.kind === 'stop_sign' || f.kind === 'traffic_signal' || f.kind === 'turn_left' || f.kind === 'turn_right') {
-        // Add perpendicular crossing street stub for authentic intersection feel
-        const crossRoad = new THREE.Mesh(new THREE.PlaneGeometry(36, Math.min(8, rw)), crossRoadMat);
+        // Real 3D intersecting cross road extending left & right with markings & sidewalks (no longer just a stub!)
+        const crossLen = 84;
+        const crossW = Math.max(6.2, Math.min(11.5, rw * 0.85));
+        const zCenter = -crossW * 0.45;
+        const crossRoad = new THREE.Mesh(new THREE.PlaneGeometry(crossLen, crossW), crossRoadMat);
         crossRoad.rotation.x = -Math.PI / 2;
-        crossRoad.position.set(0, 0.015, -4);
+        crossRoad.position.set(0, 0.015, zCenter);
         anchor.add(crossRoad);
+
+        // Edge lines on both sides of the cross street (split outside main junction box)
+        const armLen = (crossLen - rw) / 2;
+        if (armLen > 2) {
+          for (const side of [-1, 1] as const) {
+            const cx = side * (rw / 2 + armLen / 2);
+            for (const edgeSide of [-1, 1] as const) {
+              const edge = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 0.14), stopLineMat);
+              edge.rotation.x = -Math.PI / 2;
+              edge.position.set(cx, 0.032, zCenter + edgeSide * (crossW / 2 - 0.2));
+              anchor.add(edge);
+            }
+            // Cross street centerline
+            const center = new THREE.Mesh(
+              new THREE.PlaneGeometry(armLen, 0.14),
+              nearest.yellowCenterLine ? yellowLineMat : stopLineMat,
+            );
+            center.rotation.x = -Math.PI / 2;
+            center.position.set(cx, 0.032, zCenter);
+            anchor.add(center);
+            // Cross street flanking sidewalks
+            for (const swSide of [-1, 1] as const) {
+              const sw = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 1.6), crossSidewalkMat);
+              sw.rotation.x = -Math.PI / 2;
+              sw.position.set(cx, 0.075, zCenter + swSide * (crossW / 2 + 0.8));
+              anchor.add(sw);
+            }
+          }
+        }
+
+        // At 90° turns, also draw a straight-ahead continuation road so it reads as a true 4-way/T intersection!
+        if (f.kind === 'turn_left' || f.kind === 'turn_right') {
+          const contLen = 44;
+          const contW = Math.min(9.5, rw);
+          const cont = new THREE.Mesh(new THREE.PlaneGeometry(contW, contLen), crossRoadMat);
+          cont.rotation.x = -Math.PI / 2;
+          cont.position.set(0, 0.014, zCenter - crossW / 2 - contLen / 2);
+          anchor.add(cont);
+          for (const eSide of [-1, 1] as const) {
+            const ce = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
+            ce.rotation.x = -Math.PI / 2;
+            ce.position.set(eSide * (contW / 2 - 0.2), 0.032, zCenter - crossW / 2 - contLen / 2);
+            anchor.add(ce);
+          }
+          const cc = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
+          cc.rotation.x = -Math.PI / 2;
+          cc.position.set(0, 0.032, zCenter - crossW / 2 - contLen / 2);
+          anchor.add(cc);
+        }
+
+        // Dedicated lane arrows & solid lane-change restriction lines on multi-lane approaches (片側2/3車線)
+        const lanesPerDir = Math.floor(nearest.lanes / 2);
+        if (lanesPerDir >= 2) {
+          const laneW = (rw / 2) / lanesPerDir;
+          // Solid yellow/white lane boundary for last 22m before intersection (進路変更禁止区間)
+          for (let k = 1; k < lanesPerDir; k++) {
+            const solidX = -rw * 0.5 * (k / lanesPerDir);
+            const solid = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 22), yellowLineMat);
+            solid.rotation.x = -Math.PI / 2;
+            solid.position.set(solidX, 0.038, 13.5);
+            anchor.add(solid);
+          }
+          // Directional arrows painted at 15m and 34m before stop line
+          for (const az of [15, 34]) {
+            for (let li = 0; li < lanesPerDir; li++) {
+              // li = 0 is leftmost lane, li = lanesPerDir - 1 is innermost (right-turn lane)
+              const lx = -rw / 2 + laneW * (li + 0.5);
+              let mat = straightArrowMat;
+              if (li === lanesPerDir - 1 && (f.kind === 'turn_right' || f.kind === 'traffic_signal')) {
+                mat = rightArrowMat; // 右折専用レーン
+              } else if (li === 0 && f.kind === 'turn_left') {
+                mat = leftArrowMat; // 左折専用レーン
+              }
+              const arrow = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 3.2), mat);
+              arrow.rotation.x = -Math.PI / 2;
+              arrow.position.set(lx, 0.043, az);
+              anchor.add(arrow);
+            }
+          }
+        } else if (f.kind === 'turn_left' || f.kind === 'turn_right') {
+          // Single-lane turn approach arrow
+          const mat = f.kind === 'turn_right' ? rightArrowMat : leftArrowMat;
+          const arrow = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 3.0), mat);
+          arrow.rotation.x = -Math.PI / 2;
+          arrow.position.set(-rw * 0.25, 0.043, 14);
+          anchor.add(arrow);
+        }
       }
 
       if (f.kind === 'stop_sign') {

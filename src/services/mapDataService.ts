@@ -17,7 +17,7 @@ import { generateJapaneseRoadsideBuildings } from './presetRoutes';
 import { enrichRouteWithRealElevation } from './elevationService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v3';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v4';
 
 export interface GeocodeResult {
   label: string;
@@ -124,16 +124,39 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
 } {
   const hw = tags?.highway ?? 'unclassified';
   const parsedWidth = tags?.width ? parseFloat(tags.width) : NaN;
-  const parsedLanes = tags?.lanes ? parseInt(tags.lanes, 10) : NaN;
+  const parsedTotal = tags?.lanes ? parseInt(tags.lanes, 10) : NaN;
+  const parsedFwd = tags?.['lanes:forward'] ? parseInt(tags['lanes:forward'], 10) : NaN;
+  const parsedBack = tags?.['lanes:backward'] ? parseInt(tags['lanes:backward'], 10) : NaN;
   const parsedSpeed = tags?.maxspeed ? parseInt(tags.maxspeed, 10) : NaN;
 
+  // Infer total carriageway lanes (even number 2 / 4 / 6 for symmetric left-right rendering)
+  let rawLanes = NaN;
+  if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+    rawLanes = tags?.oneway === 'yes' ? parsedTotal * 2 : parsedTotal;
+  } else if (Number.isFinite(parsedFwd) && parsedFwd > 0) {
+    rawLanes = parsedFwd + (Number.isFinite(parsedBack) && parsedBack > 0 ? parsedBack : parsedFwd);
+  }
+  const snapEvenLanes = (n: number): number => {
+    if (n >= 5) return 6; // 片側3車線
+    if (n >= 3) return 4; // 片側2車線
+    return 2; // 片側1車線
+  };
+
   if (hw === 'trunk' || hw === 'primary' || hw === 'secondary') {
-    const lanes = Number.isFinite(parsedLanes) ? Math.max(2, Math.min(4, parsedLanes)) : hw === 'secondary' ? 2 : 4;
-    const roadWidth = Number.isFinite(parsedWidth) ? Math.max(6.5, Math.min(14, parsedWidth)) : lanes >= 4 ? 11.2 : 7.8;
+    const inferredDefault = hw === 'trunk' ? 6 : 4; // 片側3車線 (trunk) / 片側2車線 (primary/secondary)
+    const lanes = Number.isFinite(rawLanes) ? snapEvenLanes(Math.max(2, Math.min(6, rawLanes))) : inferredDefault;
+    const minLaneWidth = lanes * 3.1 + 0.6;
+    const roadWidth = Number.isFinite(parsedWidth)
+      ? Math.max(minLaneWidth * 0.88, Math.min(22, parsedWidth))
+      : lanes >= 6
+        ? 18.8
+        : lanes >= 4
+          ? 12.8
+          : 7.8;
     return {
       roadWidth,
       lanes,
-      speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : lanes >= 4 ? 50 : 40,
+      speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : lanes >= 6 ? 60 : lanes >= 4 ? 50 : 40,
       category: 'arterial',
       yellowCenterLine: true,
       hasSidewalk: true,
@@ -141,10 +164,12 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
   }
 
   if (hw === 'tertiary') {
+    const lanes = Number.isFinite(rawLanes) ? snapEvenLanes(Math.max(2, Math.min(4, rawLanes))) : 2;
+    const defaultW = lanes >= 4 ? 12.2 : 7.4;
     return {
-      roadWidth: Number.isFinite(parsedWidth) ? Math.max(5.5, Math.min(10, parsedWidth)) : 7.2,
-      lanes: Number.isFinite(parsedLanes) ? parsedLanes : 2,
-      speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : 40,
+      roadWidth: Number.isFinite(parsedWidth) ? Math.max(5.8, Math.min(14, parsedWidth)) : defaultW,
+      lanes,
+      speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : lanes >= 4 ? 50 : 40,
       category: 'shopping',
       yellowCenterLine: true,
       hasSidewalk: true,
@@ -152,7 +177,7 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
   }
 
   return {
-    roadWidth: Number.isFinite(parsedWidth) ? Math.max(4.4, Math.min(7.5, parsedWidth)) : 5.2,
+    roadWidth: Number.isFinite(parsedWidth) ? Math.max(4.6, Math.min(8.0, parsedWidth)) : 5.4,
     lanes: 2,
     speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : 30,
     category: 'residential',

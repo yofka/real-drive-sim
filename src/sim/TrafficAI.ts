@@ -47,7 +47,8 @@ export class TrafficSimulation {
   private config: SimulationConfig;
   private nextDynamicId = 1;
   private oncomingSpawnCooldown = 1.5;
-  private leadCarSpawned = false;
+  private leadSpawnCooldown = 1.2;
+  private rearSpawnCooldown = 2.0;
 
   constructor(route: RouteData, config: SimulationConfig) {
     this.route = route;
@@ -229,13 +230,43 @@ export class TrafficSimulation {
       }
     }
 
-    // 3. Optionally spawn a lead car ahead on arterial/shopping roads
-    if (!this.leadCarSpawned && trafficFactor >= 0.25 && this.config.segmentEndS - player.s > 250) {
-      const leadS = player.s + 55;
+    // 3. Dynamically spawn same-direction lead cars (車間距離) & rear/adjacent-lane cars (ミラー確認)
+    this.leadSpawnCooldown -= clampedDt;
+    const leadCount = this.agents.filter((a) => a.kind === 'lead_car').length;
+    const maxLeads = Math.max(1, Math.round(trafficFactor * 3));
+    if (
+      trafficFactor >= 0.15 &&
+      this.leadSpawnCooldown <= 0 &&
+      leadCount < maxLeads &&
+      this.config.segmentEndS - player.s > 90
+    ) {
+      const leadS = player.s + 42 + Math.random() * 55;
       const smp = sampleRouteAtS(samples, leadS);
-      if (smp.roadWidth >= 6.0) {
-        this.leadCarSpawned = true;
-        this.spawnLeadCar(leadS);
+      if (smp.roadWidth >= 5.8) {
+        const lanesPerDir = Math.max(1, Math.floor(smp.lanes / 2));
+        const laneIdx = leadCount % lanesPerDir;
+        this.spawnLeadCar(leadS, laneIdx, lanesPerDir);
+        this.leadSpawnCooldown = Math.max(4.5, 11 - trafficFactor * 5.5);
+      }
+    }
+
+    this.rearSpawnCooldown -= clampedDt;
+    const rearCount = this.agents.filter((a) => a.kind === 'rear_car').length;
+    const maxRears = Math.max(1, Math.round(trafficFactor * 2));
+    if (
+      trafficFactor >= 0.15 &&
+      this.rearSpawnCooldown <= 0 &&
+      rearCount < maxRears &&
+      player.s - this.config.segmentStartS > 32
+    ) {
+      const rearS = Math.max(this.config.segmentStartS + 4, player.s - 28 - Math.random() * 28);
+      const smp = sampleRouteAtS(samples, rearS);
+      if (smp.roadWidth >= 5.8) {
+        const lanesPerDir = Math.max(1, Math.floor(smp.lanes / 2));
+        // On multi-lane roads, spawn one car in an adjacent lane to overtake cleanly in the side mirrors!
+        const laneIdx = lanesPerDir >= 2 ? (rearCount % 2 === 0 ? 1 : 0) : 0;
+        this.spawnRearCar(rearS, laneIdx, lanesPerDir);
+        this.rearSpawnCooldown = Math.max(5.5, 13 - trafficFactor * 6.5);
       }
     }
 
@@ -438,12 +469,20 @@ export class TrafficSimulation {
     });
   }
 
-  private spawnLeadCar(s: number): void {
+  private getSameDirLaneD(halfRoad: number, laneIdx: number, lanesPerDir: number): number {
+    if (lanesPerDir <= 1) return -Math.max(1.1, halfRoad * 0.5);
+    const laneW = halfRoad / lanesPerDir;
+    const clampedIdx = Math.max(0, Math.min(lanesPerDir - 1, laneIdx));
+    // laneIdx 0 = leftmost lane, laneIdx (lanesPerDir - 1) = rightmost lane nearest center
+    return -halfRoad + laneW * (clampedIdx + 0.5);
+  }
+
+  private spawnLeadCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
     const sample = sampleRouteAtS(this.route.samples, s);
     const halfRoad = sample.roadWidth / 2;
-    const d = -Math.max(1.1, halfRoad * 0.5);
+    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir);
     const world = frenetToWorld(this.route.samples, s, d);
-    const targetSpeed = (sample.speedLimit * 0.86) / 3.6;
+    const targetSpeed = (sample.speedLimit * (0.82 + (laneIdx * 0.08))) / 3.6;
 
     this.agents.push({
       id: `lead_${this.nextDynamicId++}`,
@@ -453,12 +492,47 @@ export class TrafficSimulation {
       heading: world.heading,
       s,
       d,
+      homeD: d,
       speed: targetSpeed,
       targetSpeed,
       width: 1.7,
       length: 4.2,
       height: 1.5,
-      color: '#475569',
+      color: CAR_COLORS[this.nextDynamicId % CAR_COLORS.length],
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    });
+  }
+
+  private spawnRearCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
+    const sample = sampleRouteAtS(this.route.samples, s);
+    const halfRoad = sample.roadWidth / 2;
+    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir);
+    const world = frenetToWorld(this.route.samples, s, d);
+    // Cars in the adjacent lane travel slightly faster so you see them approaching in your side mirror!
+    const speedFactor = lanesPerDir >= 2 && laneIdx > 0 ? 1.02 : 0.9;
+    const targetSpeed = (sample.speedLimit * speedFactor) / 3.6;
+
+    this.agents.push({
+      id: `rear_${this.nextDynamicId++}`,
+      kind: 'rear_car',
+      x: world.x,
+      z: world.z,
+      heading: world.heading,
+      s,
+      d,
+      homeD: d,
+      speed: Math.min(targetSpeed, 12),
+      targetSpeed,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: CAR_COLORS[(this.nextDynamicId + 2) % CAR_COLORS.length],
       state: 'cruising',
       hazardLights: false,
       brakeLights: false,
@@ -756,9 +830,10 @@ export class TrafficSimulation {
       return;
     }
 
-    if (agent.kind === 'lead_car') {
-      // Lead car respects red lights and occasionally brakes suddenly when hazardFrequency is high
-      let desiredSpeed = (sample.speedLimit * 0.88) / 3.6;
+    if (agent.kind === 'lead_car' || agent.kind === 'rear_car') {
+      const isRear = agent.kind === 'rear_car';
+      const baseLaneD = agent.homeD ?? -Math.max(1.1, halfRoad * 0.5);
+      let desiredSpeed = agent.targetSpeed > 0 ? agent.targetSpeed : (sample.speedLimit * 0.88) / 3.6;
       agent.hazardLights = false;
 
       // Check upcoming red traffic signal
@@ -772,24 +847,56 @@ export class TrafficSimulation {
         desiredSpeed = 0;
         agent.state = 'stopped_for_signal';
       } else {
-        // Occasional sudden hazard braking if player is following closely & hazardFrequency > 35
-        const hazardFreq = this.config.hazardFrequency / 100;
-        const gap = agent.s - player.s;
-        if (hazardFreq > 0.35 && gap > 14 && gap < 38 && Math.sin(simTimeSec * 0.35) > 0.92) {
-          agent.state = 'braking_hard';
-          desiredSpeed = 1.0;
-          agent.hazardLights = true;
+        // Keep safe following gap to any same-lane car ahead (including player for rear_car!)
+        const sameLaneAhead = this.agents.find((o) => {
+          if (o.id === agent.id) return false;
+          if (o.kind !== 'lead_car' && o.kind !== 'rear_car') return false;
+          const dsAhead = o.s - agent.s;
+          return dsAhead > 0 && dsAhead < 22 && Math.abs(o.d - agent.d) < 1.8;
+        });
+
+        const playerAheadDist = player.s - agent.s;
+        const playerSameLane = Math.abs(player.d - agent.d) < 1.85;
+
+        if (isRear && playerSameLane && playerAheadDist > 0 && playerAheadDist < 24) {
+          // Maintain realistic room-mirror following gap behind player (never ram from behind!)
+          if (playerAheadDist < 12) {
+            desiredSpeed = Math.max(0, player.speed * 0.7);
+            agent.state = 'yielding';
+          } else {
+            desiredSpeed = Math.min(desiredSpeed, Math.max(0, player.speed * 0.96));
+            agent.state = 'cruising';
+          }
+        } else if (sameLaneAhead) {
+          const dist = sameLaneAhead.s - agent.s;
+          desiredSpeed = dist < 11 ? 0 : Math.min(desiredSpeed, Math.max(0, sameLaneAhead.speed * 0.88));
+          agent.state = 'yielding';
+        } else if (!isRear) {
+          // Occasional sudden hazard braking if player is following closely & hazardFrequency > 35
+          const hazardFreq = this.config.hazardFrequency / 100;
+          const gap = agent.s - player.s;
+          if (hazardFreq > 0.35 && gap > 14 && gap < 38 && Math.sin(simTimeSec * 0.35) > 0.92) {
+            agent.state = 'braking_hard';
+            desiredSpeed = 1.0;
+            agent.hazardLights = true;
+          } else {
+            agent.state = 'cruising';
+          }
         } else {
           agent.state = 'cruising';
         }
       }
 
-      // Avoid colliding with parked vehicles by shifting slightly right
-      const parkedAhead = parkedVehicles.find((p) => p.s - agent.s > -3 && p.s - agent.s < 24);
-      const targetD = parkedAhead ? 0.25 : -Math.max(1.1, halfRoad * 0.5);
+      // Avoid colliding with parked vehicles by shifting gently right
+      const parkedAhead = parkedVehicles.find(
+        (p) => p.d < 0 && p.s - agent.s > -3 && p.s - agent.s < 24 && Math.abs(p.d - baseLaneD) < 1.9,
+      );
+      const targetD = parkedAhead
+        ? Math.min(halfRoad * -0.1, parkedAhead.d + parkedAhead.width / 2 + agent.width / 2 + 0.5)
+        : baseLaneD;
       agent.d += (targetD - agent.d) * Math.min(1, dt * 2.5);
 
-      const accel = desiredSpeed < agent.speed ? 6.2 : 2.2;
+      const accel = desiredSpeed < agent.speed ? 6.5 : 2.3;
       agent.brakeLights = desiredSpeed < agent.speed - 0.6 || desiredSpeed < 0.2;
       if (Math.abs(desiredSpeed - agent.speed) <= accel * dt) {
         agent.speed = desiredSpeed;
