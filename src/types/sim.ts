@@ -115,6 +115,8 @@ export interface RouteFeature {
   label: string;
   description?: string;
   crossRoadAngle?: number;
+  /** Optional real OSM intersection name (e.g. "泉町", "松本町") */
+  junctionName?: string;
 }
 
 export type OsmRoofShape = 'flat' | 'gabled' | 'hipped' | 'pyramidal' | 'skillion' | 'dome';
@@ -238,6 +240,44 @@ export interface SurroundingRoadWay {
   points: Array<{ x: number; y: number; z: number }>;
 }
 
+export interface IntersectionArm {
+  /** Outgoing world azimuth in radians (0 = -Z North, +PI/2 = +X East) radiating away from junction center */
+  heading: number;
+  /** Full drivable asphalt width of this arm (meters) */
+  roadWidth: number;
+  lanes: number;
+  oneway: boolean;
+  /** Role of this arm relative to the ego route */
+  role: 'ego_in' | 'ego_out' | 'cross';
+}
+
+export interface IntersectionCluster {
+  id: string;
+  /** Arc length s along ego route */
+  s: number;
+  x: number;
+  y: number;
+  z: number;
+  /** Ego approach heading entering the junction (radians) */
+  approachHeading: number;
+  /** Ego grade at the junction for pitch alignment */
+  grade: number;
+  /** Optional real OSM junction name (e.g. "泉町") */
+  name?: string;
+  hasSignal: boolean;
+  hasCrosswalk: boolean;
+  /** True when the ego route turns right or has a right-turn lane at this signal */
+  hasRightTurnArrow?: boolean;
+  /** Index into RouteData.features for synchronized signal timing */
+  signalFeatureIndex?: number;
+  /** Extra width to the right (meters) when a separated opposite carriageway passes through this junction */
+  dualExtraRight?: number;
+  /** Radiating arms sorted clockwise by heading (real OSM angles & widths) */
+  arms: IntersectionArm[];
+  /** Characteristic plaza clearance radius (meters) */
+  plazaRadius: number;
+}
+
 export interface RouteData {
   id: string;
   name: string;
@@ -253,6 +293,7 @@ export interface RouteData {
   features: RouteFeature[];
   buildings: BuildingFootprint[];
   surroundingRoads?: SurroundingRoadWay[];
+  intersections?: IntersectionCluster[];
   osmStructures?: OsmStructure[];
   osmLandAreas?: OsmLandArea[];
   osmTrees?: OsmTree[];

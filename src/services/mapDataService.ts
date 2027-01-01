@@ -2,6 +2,8 @@ import type {
   BuildingFootprint,
   BuildingKind,
   GeoPoint,
+  IntersectionArm,
+  IntersectionCluster,
   OsmLandArea,
   OsmLandAreaKind,
   OsmRoofShape,
@@ -21,6 +23,7 @@ import {
   headingToCompassDegrees,
   normalizeAngle,
   resamplePolyline,
+  rightFromHeading,
   sampleRouteAtS,
 } from './geoProjection';
 import { generateJapaneseRoadsideBuildings } from './presetRoutes';
@@ -28,7 +31,7 @@ import { enrichRouteWithRealElevation } from './elevationService';
 import { resolvePlateauDatasetsForRoute } from './plateauService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v10';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v11';
 
 export interface GeocodeResult {
   label: string;
@@ -550,6 +553,278 @@ export function extractSurroundingRoadWays(
   return results.slice(0, 220).map((r) => r.road);
 }
 
+export interface NamedJunctionNode {
+  x: number;
+  z: number;
+  name: string;
+}
+
+/**
+ * Pure helper: cluster nearby route junction features (`traffic_signal`, `turn_left`,
+ * `turn_right`, `stop_sign`) into unified `IntersectionCluster` descriptors containing all
+ * radiating road arms at their real OSM azimuths & widths, plus dual-carriageway span and
+ * real Japanese intersection nameplates (e.g. "泉町").
+ */
+export function extractIntersections(
+  samples: RouteSample[],
+  features: RouteFeature[],
+  surroundingRoads?: SurroundingRoadWay[],
+  namedJunctions?: NamedJunctionNode[],
+): IntersectionCluster[] {
+  if (samples.length < 2 || features.length === 0) return [];
+  const totalLen = samples[samples.length - 1].s;
+
+  const indexedJunctions = features
+    .map((f, idx) => ({ feature: f, featureIndex: idx }))
+    .filter(
+      ({ feature }) =>
+        feature.kind === 'traffic_signal' ||
+        feature.kind === 'turn_left' ||
+        feature.kind === 'turn_right' ||
+        feature.kind === 'stop_sign',
+    )
+    .sort((a, b) => a.feature.s - b.feature.s);
+
+  if (indexedJunctions.length === 0) return [];
+
+  // Cluster junction features within 32m along route into one logical intersection
+  const groups: Array<typeof indexedJunctions> = [];
+  for (const item of indexedJunctions) {
+    const lastGroup = groups[groups.length - 1];
+    if (lastGroup && Math.abs(item.feature.s - lastGroup[lastGroup.length - 1].feature.s) <= 32) {
+      lastGroup.push(item);
+    } else {
+      groups.push([item]);
+    }
+  }
+
+  const nonOppRoads = (surroundingRoads ?? []).filter(
+    (r) => !r.isOppositeCarriageway && r.points.length >= 2,
+  );
+  const oppRoads = (surroundingRoads ?? []).filter(
+    (r) => r.isOppositeCarriageway && r.points.length >= 2,
+  );
+
+  const clusters: IntersectionCluster[] = [];
+
+  for (let gi = 0; gi < groups.length; gi++) {
+    const group = groups[gi];
+    const sigEntry = group.find((g) => g.feature.kind === 'traffic_signal');
+    const turnEntry = group.find(
+      (g) => g.feature.kind === 'turn_right' || g.feature.kind === 'turn_left',
+    );
+    const primary = turnEntry ?? sigEntry ?? group[0];
+    const centerS = primary.feature.s;
+    const centerSmp = sampleRouteAtS(samples, centerS);
+    const inSmp = sampleRouteAtS(samples, Math.max(0, centerS - 14));
+    const outSmp = sampleRouteAtS(samples, Math.min(totalLen, centerS + 14));
+
+    const hasSignal = Boolean(sigEntry);
+    const hasCrosswalk =
+      hasSignal ||
+      features.some((f) => f.kind === 'crosswalk' && Math.abs(f.s - centerS) <= 28);
+
+    // Measure separated opposite carriageway span right next to this junction (e.g. Shin-Yokohama Dori)
+    let dualExtraRight = 0;
+    if (centerSmp.oneway && oppRoads.length > 0) {
+      const { rx, rz } = rightFromHeading(inSmp.heading);
+      const egoHalfW = inSmp.roadWidth * 0.5;
+      for (const opp of oppRoads) {
+        for (const p of opp.points) {
+          if (Math.hypot(p.x - centerSmp.x, p.z - centerSmp.z) > 36) continue;
+          const lat = (p.x - centerSmp.x) * rx + (p.z - centerSmp.z) * rz;
+          if (lat > egoHalfW + 1.5 && lat <= 32) {
+            const outerRight = lat + opp.roadWidth * 0.5 - egoHalfW;
+            if (outerRight > dualExtraRight && outerRight <= 26) {
+              dualExtraRight = outerRight;
+            }
+          }
+        }
+      }
+    }
+
+    const rawArms: IntersectionArm[] = [
+      {
+        heading: normalizeAngle(inSmp.heading + Math.PI),
+        roadWidth: inSmp.roadWidth,
+        lanes: inSmp.lanes,
+        oneway: Boolean(inSmp.oneway),
+        role: 'ego_in',
+      },
+      {
+        heading: outSmp.heading,
+        roadWidth: outSmp.roadWidth,
+        lanes: outSmp.lanes,
+        oneway: Boolean(outSmp.oneway),
+        role: 'ego_out',
+      },
+    ];
+
+    // Extract radiating arms from real OSM surrounding non-opposite streets passing near junction center
+    let realCrossCount = 0;
+    for (const road of nonOppRoads) {
+      const pts = road.points;
+      let bestIdx = -1;
+      let bestDist = 26;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.hypot(pts[i].x - centerSmp.x, pts[i].z - centerSmp.z);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) continue;
+
+      const anchor = pts[bestIdx];
+      // Look ~12m backward along polyline for stable radiating arm azimuth
+      if (bestIdx > 0) {
+        let backIdx = bestIdx - 1;
+        while (
+          backIdx > 0 &&
+          Math.hypot(pts[backIdx].x - anchor.x, pts[backIdx].z - anchor.z) < 10
+        ) {
+          backIdx--;
+        }
+        const dx = pts[backIdx].x - anchor.x;
+        const dz = pts[backIdx].z - anchor.z;
+        if (Math.hypot(dx, dz) > 2.5) {
+          rawArms.push({
+            heading: headingFromDelta(dx, dz),
+            roadWidth: road.roadWidth,
+            lanes: road.lanes,
+            oneway: road.oneway,
+            role: 'cross',
+          });
+          realCrossCount++;
+        }
+      }
+      // Look ~12m forward along polyline for stable radiating arm azimuth
+      if (bestIdx < pts.length - 1) {
+        let fwdIdx = bestIdx + 1;
+        while (
+          fwdIdx < pts.length - 1 &&
+          Math.hypot(pts[fwdIdx].x - anchor.x, pts[fwdIdx].z - anchor.z) < 10
+        ) {
+          fwdIdx++;
+        }
+        const dx = pts[fwdIdx].x - anchor.x;
+        const dz = pts[fwdIdx].z - anchor.z;
+        if (Math.hypot(dx, dz) > 2.5) {
+          rawArms.push({
+            heading: headingFromDelta(dx, dz),
+            roadWidth: road.roadWidth,
+            lanes: road.lanes,
+            oneway: road.oneway,
+            role: 'cross',
+          });
+          realCrossCount++;
+        }
+      }
+    }
+
+    // Synthetic / fallback perpendicular cross arms when no real OSM cross road is nearby
+    if (realCrossCount === 0) {
+      const crossW = Math.max(6.2, Math.min(11.5, inSmp.roadWidth * 0.85));
+      rawArms.push(
+        {
+          heading: normalizeAngle(inSmp.heading - Math.PI / 2),
+          roadWidth: crossW,
+          lanes: 2,
+          oneway: false,
+          role: 'cross',
+        },
+        {
+          heading: normalizeAngle(inSmp.heading + Math.PI / 2),
+          roadWidth: crossW,
+          lanes: 2,
+          oneway: false,
+          role: 'cross',
+        },
+      );
+      if (turnEntry) {
+        // Straight continuation arm at synthetic 90-degree turns
+        rawArms.push({
+          heading: inSmp.heading,
+          roadWidth: Math.min(9.5, inSmp.roadWidth),
+          lanes: 2,
+          oneway: false,
+          role: 'cross',
+        });
+      }
+    }
+
+    // Deduplicate radiating arms within 24 degrees (0.42 rad), preferring ego arms and wider roads
+    const deduped: IntersectionArm[] = [];
+    for (const arm of rawArms) {
+      const existingIdx = deduped.findIndex(
+        (e) => Math.abs(normalizeAngle(e.heading - arm.heading)) < 0.42,
+      );
+      if (existingIdx < 0) {
+        deduped.push({ ...arm });
+      } else {
+        const ex = deduped[existingIdx];
+        const armIsEgo = arm.role !== 'cross';
+        const exIsEgo = ex.role !== 'cross';
+        if ((armIsEgo && !exIsEgo) || (armIsEgo === exIsEgo && arm.roadWidth > ex.roadWidth)) {
+          deduped[existingIdx] = {
+            ...arm,
+            roadWidth: Math.max(arm.roadWidth, ex.roadWidth),
+          };
+        } else {
+          ex.roadWidth = Math.max(ex.roadWidth, arm.roadWidth);
+        }
+      }
+    }
+
+    deduped.sort((a, b) => a.heading - b.heading);
+
+    // Resolve real Japanese intersection name from feature tags or nearest OSM named junction/signal node
+    let junctionName = group.find((g) => g.feature.junctionName)?.feature.junctionName;
+    if (!junctionName && namedJunctions && namedJunctions.length > 0) {
+      let bestNameDist = 42;
+      for (const nj of namedJunctions) {
+        const d = Math.hypot(nj.x - centerSmp.x, nj.z - centerSmp.z);
+        if (d < bestNameDist) {
+          bestNameDist = d;
+          junctionName = nj.name;
+        }
+      }
+    }
+
+    const maxArmW = deduped.reduce((m, a) => Math.max(m, a.roadWidth), inSmp.roadWidth);
+    const plazaRadius = Math.max(
+      7.5,
+      Math.min(18.0, maxArmW * 0.7 + (dualExtraRight > 0 ? Math.min(4.0, dualExtraRight * 0.25) : 0)),
+    );
+
+    const hasRightTurnArrow = Boolean(
+      group.some((g) => g.feature.kind === 'turn_right') ||
+        inSmp.turnLanes?.some((t) => t.includes('right')) ||
+        (inSmp.oneway && inSmp.lanes >= 3),
+    );
+
+    clusters.push({
+      id: `ix_${gi}_${Math.round(centerS)}`,
+      s: centerS,
+      x: centerSmp.x,
+      y: centerSmp.y ?? 0,
+      z: centerSmp.z,
+      approachHeading: inSmp.heading,
+      grade: centerSmp.grade ?? 0,
+      name: junctionName,
+      hasSignal,
+      hasCrosswalk,
+      hasRightTurnArrow,
+      signalFeatureIndex: sigEntry?.featureIndex,
+      dualExtraRight: dualExtraRight > 0.5 ? dualExtraRight : undefined,
+      arms: deduped,
+      plazaRadius,
+    });
+  }
+
+  return clusters;
+}
+
 function makeRouteCacheKey(start: GeoPoint, end: GeoPoint): string {
   return `${start.lat.toFixed(4)},${start.lng.toFixed(4)}->${end.lat.toFixed(4)},${end.lng.toFixed(4)}`;
 }
@@ -648,6 +923,7 @@ export async function fetchRealOsmRoute(
       [out:json][timeout:16];
       (
         node["highway"~"traffic_signals|stop|crossing"](${bbox});
+        node["name"]["junction"](${bbox});
         way["highway"~"primary|secondary|tertiary|residential|unclassified|trunk|trunk_link|primary_link|secondary_link"](${bbox});
         way["amenity"~"school|fuel|parking"](${bbox});
         way["building"](${bbox});
@@ -810,6 +1086,22 @@ export async function fetchRealOsmRoute(
     });
   }
 
+  // Collect named Japanese intersection nodes (e.g. "泉町", "横浜駅西口")
+  const namedJunctions: NamedJunctionNode[] = [];
+  for (const el of overpassElements) {
+    if (el.type !== 'node' || el.lat === undefined || el.lon === undefined) continue;
+    const rawName = el.tags?.name?.trim();
+    if (!rawName) continue;
+    if (
+      el.tags?.highway === 'traffic_signals' ||
+      Boolean(el.tags?.junction) ||
+      el.tags?.place === 'junction'
+    ) {
+      const loc = geoToLocalXZ({ lat: el.lat, lng: el.lon }, origin);
+      namedJunctions.push({ x: loc.x, z: loc.z, name: rawName });
+    }
+  }
+
   // 2. Add signals, stop signs, crosswalks from Overpass near route
   for (const el of overpassElements) {
     if (el.type !== 'node' || el.lat === undefined || el.lon === undefined) continue;
@@ -834,6 +1126,17 @@ export async function fetchRealOsmRoute(
     if (features.some((f) => f.kind === kind && Math.abs(f.s - bestS) < 35)) continue;
 
     const smp = sampleRouteAtS(samples, bestS);
+    let junctionName = kind === 'traffic_signal' ? el.tags?.name?.trim() || undefined : undefined;
+    if (kind === 'traffic_signal' && !junctionName) {
+      let bestNameD = 42;
+      for (const nj of namedJunctions) {
+        const d = Math.hypot(nj.x - loc.x, nj.z - loc.z);
+        if (d < bestNameD) {
+          bestNameD = d;
+          junctionName = nj.name;
+        }
+      }
+    }
     features.push({
       id: `osm_feat_${fIdx++}`,
       kind,
@@ -845,9 +1148,12 @@ export async function fetchRealOsmRoute(
       z: smp.z,
       heading: smp.heading,
       grade: smp.grade,
+      junctionName,
       label:
         kind === 'traffic_signal'
-          ? '信号交差点（OSM実データ）'
+          ? junctionName
+            ? `${junctionName}（信号交差点）`
+            : '信号交差点（OSM実データ）'
           : kind === 'stop_sign'
             ? '一時停止（OSM実データ）'
             : '横断歩道（OSM実データ）',
@@ -1208,6 +1514,7 @@ export async function fetchRealOsmRoute(
   }
 
   const surroundingRoads = extractSurroundingRoadWays(projectedWays, samples, 115);
+  const intersections = extractIntersections(samples, features, surroundingRoads, namedJunctions);
   const buildings = generateJapaneseRoadsideBuildings(
     samples,
     osmBuildings,
@@ -1255,6 +1562,7 @@ export async function fetchRealOsmRoute(
     features,
     buildings,
     surroundingRoads,
+    intersections,
     osmStructures,
     osmLandAreas,
     osmTrees,

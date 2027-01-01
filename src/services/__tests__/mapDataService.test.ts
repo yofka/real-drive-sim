@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyRoadFromTags,
+  extractIntersections,
   extractSurroundingRoadWays,
   matchRoutePointToOsmWay,
   projectOsmWaysToLocal,
 } from '../mapDataService';
 import { geoToLocalXZ, localXZToGeo, resamplePolyline } from '../geoProjection';
+import type { RouteFeature } from '../../types/sim';
 
 describe('mapDataService Step 1: OSM way matching, oneway, turn:lanes & surrounding roads', () => {
   const origin = { lat: 35.4754, lng: 139.6227 };
@@ -124,5 +126,84 @@ describe('mapDataService Step 1: OSM way matching, oneway, turn:lanes & surround
     expect(cross).toBeDefined();
     expect(cross?.isOppositeCarriageway).toBe(false);
     expect(cross?.name).toBe('泉町通り');
+  });
+
+  it('clusters Izumicho-like dual-carriageway traffic_signal + turn_right with oblique cross arms, dualExtraRight, and nameplate', () => {
+    const rawRoute = [
+      { ...localXZToGeo(0, 80, origin), roadWidth: 10.5, lanes: 3, speedLimit: 50, category: 'arterial' as const, yellowCenterLine: false, hasSidewalk: true, oneway: true, turnLanes: ['through', 'through', 'right'] },
+      { ...localXZToGeo(0, 0, origin), roadWidth: 10.5, lanes: 3, speedLimit: 50, category: 'arterial' as const, yellowCenterLine: false, hasSidewalk: true, oneway: true, turnLanes: ['through', 'through', 'right'] },
+      { ...localXZToGeo(80, 0, origin), roadWidth: 9.2, lanes: 2, speedLimit: 40, category: 'shopping' as const, yellowCenterLine: true, hasSidewalk: true, oneway: false },
+    ];
+    const samples = resamplePolyline(rawRoute, origin, 4);
+
+    const ways = projectOsmWaysToLocal(
+      [
+        // Parallel southbound opposite carriageway on Shin-Yokohama Dori
+        {
+          id: 3001,
+          tags: { highway: 'primary', oneway: 'yes', lanes: '3' },
+          geometry: [ptToGeom(15, -80), ptToGeom(15, 0), ptToGeom(15, 80)],
+        },
+        // Straight-ahead continuation north of Izumicho + oblique WNW cross street
+        {
+          id: 3002,
+          tags: { highway: 'primary', oneway: 'yes', lanes: '3' },
+          geometry: [ptToGeom(0, 0), ptToGeom(0, -60)],
+        },
+        {
+          id: 3003,
+          tags: { highway: 'secondary', lanes: '2' },
+          geometry: [ptToGeom(-50, -18), ptToGeom(0, 0), ptToGeom(50, 18)],
+        },
+      ],
+      origin,
+    );
+    const surrounding = extractSurroundingRoadWays(ways, samples, 115);
+
+    const features: RouteFeature[] = [
+      {
+        id: 'sig_izumi',
+        kind: 'traffic_signal',
+        s: 76,
+        lat: origin.lat,
+        lng: origin.lng,
+        x: 0,
+        y: 0,
+        z: 4,
+        heading: 0,
+        grade: 0,
+        label: '信号交差点',
+      },
+      {
+        id: 'turn_izumi',
+        kind: 'turn_right',
+        s: 80,
+        lat: origin.lat,
+        lng: origin.lng,
+        x: 0,
+        y: 0,
+        z: 0,
+        heading: 0,
+        grade: 0,
+        label: '泉町を右折',
+      },
+    ];
+
+    const intersections = extractIntersections(samples, features, surrounding, [
+      { x: 6, z: -2, name: '泉町' },
+    ]);
+
+    expect(intersections).toHaveLength(1);
+    const ix = intersections[0];
+    expect(ix.name).toBe('泉町');
+    expect(ix.hasSignal).toBe(true);
+    expect(ix.signalFeatureIndex).toBe(0);
+    expect(ix.hasRightTurnArrow).toBe(true);
+    expect(ix.dualExtraRight).toBeGreaterThan(10);
+    // ego_in (South), ego_out (East), straight continuation (North), oblique cross (WNW)
+    expect(ix.arms.length).toBeGreaterThanOrEqual(4);
+    expect(ix.arms.some((a) => a.role === 'ego_in')).toBe(true);
+    expect(ix.arms.some((a) => a.role === 'ego_out')).toBe(true);
+    expect(ix.arms.some((a) => a.role === 'cross')).toBe(true);
   });
 });

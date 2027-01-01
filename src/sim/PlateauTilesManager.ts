@@ -3,13 +3,14 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { TilesRenderer } from '3d-tiles-renderer/three';
 import { GLTFExtensionsPlugin } from '3d-tiles-renderer/three/plugins';
 import type {
+  IntersectionCluster,
   PlateauDatasetRef,
   RouteData,
   RouteSample,
   ScenerySettings,
   TimeOfDay,
 } from '../types/sim';
-import { computeEcefToLocalEusMatrixElements } from '../services/geoProjection';
+import { computeEcefToLocalEusMatrixElements, rightFromHeading } from '../services/geoProjection';
 import { estimateJapanGeoidHeight } from '../services/japanGeoid';
 import {
   clearPlateauServiceCache,
@@ -139,23 +140,16 @@ interface RoadSpatialIndex {
   buckets: Map<string, RoadClearanceSeg[]>;
 }
 
-function buildRoadSpatialIndex(samples: RouteSample[], extraMarginM: number): RoadSpatialIndex {
+function buildRoadSpatialIndex(
+  samples: RouteSample[],
+  extraMarginM: number,
+  intersections?: IntersectionCluster[],
+): RoadSpatialIndex {
   const bucketSize = 40;
   const buckets = new Map<string, RoadClearanceSeg[]>();
   const keyOf = (bx: number, bz: number) => `${bx},${bz}`;
 
-  for (let i = 0; i < samples.length - 1; i++) {
-    const a = samples[i];
-    const b = samples[i + 1];
-    const seg: RoadClearanceSeg = {
-      ax: a.x,
-      az: a.z,
-      ay: a.y ?? 0,
-      bx: b.x,
-      bz: b.z,
-      by: b.y ?? 0,
-      clearanceW: Math.max(a.roadWidth, b.roadWidth) * 0.5 + extraMarginM,
-    };
+  const pushSeg = (seg: RoadClearanceSeg) => {
     const pad = seg.clearanceW + 4;
     const minBx = Math.floor((Math.min(seg.ax, seg.bx) - pad) / bucketSize);
     const maxBx = Math.floor((Math.max(seg.ax, seg.bx) + pad) / bucketSize);
@@ -172,7 +166,40 @@ function buildRoadSpatialIndex(samples: RouteSample[], extraMarginM: number): Ro
         list.push(seg);
       }
     }
+  };
+
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    pushSeg({
+      ax: a.x,
+      az: a.z,
+      ay: a.y ?? 0,
+      bx: b.x,
+      bz: b.z,
+      by: b.y ?? 0,
+      clearanceW: Math.max(a.roadWidth, b.roadWidth) * 0.5 + extraMarginM,
+    });
   }
+
+  // Step 2: protect filleted intersection plazas (including dual-carriageway opposite span) from PLATEAU corner intrusions
+  if (intersections && intersections.length > 0) {
+    for (const ix of intersections) {
+      const rClear = Math.max(6.5, ix.plazaRadius * 0.85) + extraMarginM;
+      const dualExtra = ix.dualExtraRight && ix.dualExtraRight > 0.5 ? ix.dualExtraRight : 0;
+      const { rx, rz } = rightFromHeading(ix.approachHeading);
+      pushSeg({
+        ax: ix.x,
+        az: ix.z,
+        ay: ix.y,
+        bx: ix.x + rx * dualExtra,
+        bz: ix.z + rz * dualExtra,
+        by: ix.y,
+        clearanceW: rClear,
+      });
+    }
+  }
+
   return { bucketSize, buckets };
 }
 
@@ -679,7 +706,7 @@ export class PlateauTilesManager {
     this.sampleTerrainHeight = options?.sampleTerrainHeight;
     this.isTerrainReady = options?.isTerrainReady;
     this.onTilesChanged = options?.onTilesChanged;
-    this.roadIndex = buildRoadSpatialIndex(route.samples, 0.55);
+    this.roadIndex = buildRoadSpatialIndex(route.samples, 0.55, route.intersections);
     this.sharedEdgeMaterial = new THREE.LineBasicMaterial({
       color: timeOfDay === 'night' ? 0x0f172a : 0x334155,
       transparent: true,
