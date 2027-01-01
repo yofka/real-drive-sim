@@ -28,11 +28,92 @@ export interface PlateauStatusSnapshot {
   enabled: boolean;
   state: 'idle' | 'loading' | 'active' | 'unavailable';
   activeBuildingTiles: number;
+  activeLeafBuildingTiles: number;
   activeExtraTiles: number;
+  localBuildingCells: number;
+  usingOsmFallback: boolean;
   sanitizedBuildingCount: number;
   muniCodes: string[];
   autoHeightCorrection: number;
   manualHeightOffset: number;
+}
+
+export interface VisibleBuildingTileSummary {
+  geometricError: number;
+  cells: Array<{ x: number; z: number }>;
+}
+
+export interface PlateauLocalCoverage {
+  localBuildingCells: number;
+  activeLeafBuildingTiles: number;
+  hasDenseLocalCoverage: boolean;
+}
+
+/**
+ * Pure helper: evaluate how many distinct 20m PLATEAU building cells and leaf tiles
+ * (`geometricError <= 20`) are currently rendered within `radiusM` of the vehicle/camera.
+ * Prevents sparse ancestor tiles (e.g. Yokohama L0-L3 with only 20 distant towers over 9km)
+ * from falsely hiding nearby OSM buildings.
+ */
+export function evaluatePlateauLocalCoverage(
+  tiles: Iterable<VisibleBuildingTileSummary>,
+  focusXZ: { x: number; z: number },
+  radiusM = 180,
+): PlateauLocalCoverage {
+  const rSq = radiusM * radiusM;
+  const leafRSq = (radiusM + 40) * (radiusM + 40);
+  const occupiedCells = new Set<string>();
+  let activeLeafBuildingTiles = 0;
+
+  for (const tile of tiles) {
+    let tileHasNearCell = false;
+    for (let i = 0; i < tile.cells.length; i++) {
+      const c = tile.cells[i];
+      const dx = c.x - focusXZ.x;
+      const dz = c.z - focusXZ.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq <= rSq) {
+        occupiedCells.add(`${Math.floor(c.x / 20)},${Math.floor(c.z / 20)}`);
+        tileHasNearCell = true;
+      } else if (dSq <= leafRSq) {
+        tileHasNearCell = true;
+      }
+    }
+    if (tileHasNearCell && tile.geometricError <= 20) {
+      activeLeafBuildingTiles++;
+    }
+  }
+
+  const localBuildingCells = occupiedCells.size;
+  const hasDenseLocalCoverage =
+    localBuildingCells >= 10 || (activeLeafBuildingTiles > 0 && localBuildingCells >= 4);
+
+  return { localBuildingCells, activeLeafBuildingTiles, hasDenseLocalCoverage };
+}
+
+/**
+ * Pure hysteresis state transition for PLATEAU <-> OSM building handoff.
+ * Switches immediately to PLATEAU once dense local coverage arrives, and waits
+ * `hysteresisMs` (default 1.2s) before falling back to OSM across L4 tile boundaries.
+ */
+export function computeDynamicOsmHandoff(
+  prevPlateauActive: boolean,
+  hasDenseLocalCoverage: boolean,
+  nowMs: number,
+  lowCoverageSinceMs: number | null,
+  hysteresisMs = 1200,
+): { plateauActive: boolean; lowCoverageSinceMs: number | null } {
+  if (hasDenseLocalCoverage) {
+    return { plateauActive: true, lowCoverageSinceMs: null };
+  }
+  if (!prevPlateauActive) {
+    return { plateauActive: false, lowCoverageSinceMs: null };
+  }
+  const since = lowCoverageSinceMs ?? nowMs;
+  if (nowMs - since >= hysteresisMs) {
+    return { plateauActive: false, lowCoverageSinceMs: null };
+  }
+  return { plateauActive: true, lowCoverageSinceMs: since };
 }
 
 interface ManagedTileset {
@@ -335,15 +416,22 @@ export class PlateauTilesManager {
   private readonly tilesets: ManagedTileset[] = [];
   private readonly roadIndex: RoadSpatialIndex;
   private readonly sanitizedScenes = new WeakSet<THREE.Object3D>();
-  private readonly pendingCalibrationScenes = new Set<THREE.Object3D>();
+  private readonly pendingCalibrationScenes = new Map<THREE.Object3D, number>();
+  private readonly visibleBuildingTiles = new Map<THREE.Object3D, VisibleBuildingTileSummary>();
   private dracoLoader: DRACOLoader | null = null;
   private disposed = false;
 
   private camera: THREE.Camera | null = null;
   private webglRenderer: THREE.WebGLRenderer | null = null;
   private initialized = false;
-  private buildingsVisibleNotified = false;
-  private hasNearbyBuildingTile = false;
+  private plateauBuildingsActive = false;
+  private lowCoverageSinceMs: number | null = null;
+  private lastCoverageCheckMs = 0;
+  private latestLocalCoverage: PlateauLocalCoverage = {
+    localBuildingCells: 0,
+    activeLeafBuildingTiles: 0,
+    hasDenseLocalCoverage: false,
+  };
   private autoHeightCorrection = 0;
   private calibrated = false;
   private manualHeightOffset: number;
@@ -402,11 +490,11 @@ export class PlateauTilesManager {
     if (this.disposed || this.calibrated || this.pendingCalibrationScenes.size === 0) return;
     this.group.updateMatrixWorld(true);
     this.transformGroup.updateMatrixWorld(true);
-    for (const modelScene of this.pendingCalibrationScenes) {
+    for (const [modelScene, geomErr] of this.pendingCalibrationScenes) {
       if (this.calibrated) break;
       if (!modelScene.parent) continue;
       modelScene.updateMatrixWorld(true);
-      this.tryCalibrateFromFlatRoadside(modelScene);
+      this.tryCalibrateFromFlatRoadside(modelScene, geomErr);
     }
     this.pendingCalibrationScenes.clear();
   }
@@ -429,7 +517,7 @@ export class PlateauTilesManager {
     }
   }
 
-  public update(): void {
+  public update(focusXZ?: { x: number; z: number }): void {
     if (this.disposed || !this.initialized || !this.camera) return;
 
     this.camera.updateMatrixWorld();
@@ -445,12 +533,30 @@ export class PlateauTilesManager {
 
     if (bldgVisible > 0) {
       this.state = 'active';
-      if (this.hasNearbyBuildingTile && !this.buildingsVisibleNotified) {
-        this.buildingsVisibleNotified = true;
-        this.onBuildingsVisibleChange?.(true);
-      }
     } else if (extraVisible > 0 && this.state === 'loading') {
       this.state = 'active';
+    }
+
+    // Re-evaluate local building density around current vehicle position at ~6Hz (sub-millisecond)
+    const now = performance.now();
+    if (now - this.lastCoverageCheckMs >= 160) {
+      this.lastCoverageCheckMs = now;
+      const focus = focusXZ ?? { x: this.camera.position.x, z: this.camera.position.z };
+      const cov = evaluatePlateauLocalCoverage(this.visibleBuildingTiles.values(), focus, 180);
+      this.latestLocalCoverage = cov;
+
+      const next = computeDynamicOsmHandoff(
+        this.plateauBuildingsActive,
+        cov.hasDenseLocalCoverage,
+        now,
+        this.lowCoverageSinceMs,
+        1200,
+      );
+      this.lowCoverageSinceMs = next.lowCoverageSinceMs;
+      if (next.plateauActive !== this.plateauBuildingsActive) {
+        this.plateauBuildingsActive = next.plateauActive;
+        this.onBuildingsVisibleChange?.(this.plateauBuildingsActive);
+      }
     }
   }
 
@@ -468,7 +574,10 @@ export class PlateauTilesManager {
         (this.settings.preset === 'plateau_standard' || this.settings.preset === 'plateau_ultra'),
       state: this.state,
       activeBuildingTiles,
+      activeLeafBuildingTiles: this.latestLocalCoverage.activeLeafBuildingTiles,
       activeExtraTiles,
+      localBuildingCells: this.latestLocalCoverage.localBuildingCells,
+      usingOsmFallback: !this.plateauBuildingsActive,
       sanitizedBuildingCount: this.sanitizedBuildingCount,
       muniCodes: this.muniCodes,
       autoHeightCorrection: this.autoHeightCorrection,
@@ -541,12 +650,18 @@ export class PlateauTilesManager {
       } else {
         tr.lruCache.maxBytesSize = maxCacheBytes;
         tr.lruCache.maxSize = isUltra ? 700 : 450;
+        // Boost download/parse concurrency so 5-level REPLACE trees (e.g. Yokohama 14102 L0->L4) refine rapidly
+        const dlQueue = tr.downloadQueue as unknown as { maxJobsPerOrigin?: number };
+        if (typeof dlQueue.maxJobsPerOrigin === 'number') {
+          dlQueue.maxJobsPerOrigin = 16;
+        }
+        tr.parseQueue.maxJobs = 6;
         sharedLead = tr;
       }
 
-      tr.errorTarget = ref.featureType === 'bldg' ? (isUltra ? 8 : 13) : 14;
+      tr.errorTarget = ref.featureType === 'bldg' ? (isUltra ? 6 : 10) : 14;
       tr.loadSiblings = false;
-      tr.maxTilesProcessed = isUltra ? 24 : 14;
+      tr.maxTilesProcessed = isUltra ? 32 : 22;
 
       const isDetailOnly = ref.featureType === 'frn' || ref.featureType === 'veg';
 
@@ -555,9 +670,18 @@ export class PlateauTilesManager {
         this.styleLoadedTile(modelScene, isDetailOnly);
       });
 
-      tr.addEventListener('tile-visibility-change', ({ scene: modelScene, visible }) => {
-        if (this.disposed || !visible || ref.featureType !== 'bldg' || !modelScene) return;
-        this.processVisibleBuildingTile(modelScene);
+      tr.addEventListener('tile-visibility-change', ({ tile, scene: modelScene, visible }) => {
+        if (this.disposed || ref.featureType !== 'bldg' || !modelScene) return;
+        if (!visible) {
+          this.visibleBuildingTiles.delete(modelScene);
+          this.pendingCalibrationScenes.delete(modelScene);
+          return;
+        }
+        const geomErr =
+          typeof (tile as { geometricError?: unknown } | undefined)?.geometricError === 'number'
+            ? (tile as { geometricError: number }).geometricError
+            : Infinity;
+        this.processVisibleBuildingTile(modelScene, geomErr);
       });
 
       tr.addEventListener('load-error', () => {
@@ -610,51 +734,56 @@ export class PlateauTilesManager {
 
   /**
    * Process a newly visible PLATEAU building tile in local EUS world space:
-   * 1) Calibrate height once using FLAT roadside buildings only (never hillside/cliff buildings!).
-   * 2) Sanitize & strip any individual building (`_BATCHID`) that physically intrudes into the road.
-   * 3) Notify listeners for live scene integrity auditing.
+   * 1) Index unique 20m building footprint cells so dynamic OSM handoff only fires on dense local tiles (never sparse L0-L3!).
+   * 2) Calibrate height once using FLAT roadside buildings from dense leaf tiles only.
+   * 3) Sanitize & strip any individual building (`_BATCHID`) that physically intrudes into the road.
+   * 4) Notify listeners for live scene integrity auditing.
    */
-  private processVisibleBuildingTile(modelScene: THREE.Object3D): void {
+  private processVisibleBuildingTile(modelScene: THREE.Object3D, geometricError: number): void {
     if (this.route.samples.length === 0) return;
 
     this.group.updateMatrixWorld(true);
     this.transformGroup.updateMatrixWorld(true);
     modelScene.updateMatrixWorld(true);
 
-    const worldBox = new THREE.Box3().setFromObject(modelScene);
-    if (worldBox.isEmpty()) return;
-
-    // Check AABB proximity (not just tileCenter) so large 500m tiles overlapping the road are handled accurately
-    let nearRoute = false;
-    const expandNear = 120;
-    for (let i = 0; i < this.route.samples.length; i += 3) {
-      const s = this.route.samples[i];
-      if (
-        s.x >= worldBox.min.x - expandNear &&
-        s.x <= worldBox.max.x + expandNear &&
-        s.z >= worldBox.min.z - expandNear &&
-        s.z <= worldBox.max.z + expandNear
-      ) {
-        nearRoute = true;
-        break;
+    // 1. Collect unique 20m XZ building footprint cells actually present in this tile
+    const cellMap = new Map<string, { x: number; z: number }>();
+    const vPos = new THREE.Vector3();
+    modelScene.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+      const posAttr = obj.geometry.getAttribute('position');
+      if (!posAttr || posAttr.count < 3) return;
+      const stride = Math.max(1, Math.floor(posAttr.count / 1200));
+      for (let vi = 0; vi < posAttr.count; vi += stride) {
+        vPos.fromBufferAttribute(posAttr, vi).applyMatrix4(obj.matrixWorld);
+        if (!Number.isFinite(vPos.x + vPos.z)) continue;
+        const gx = Math.floor(vPos.x / 20);
+        const gz = Math.floor(vPos.z / 20);
+        const k = `${gx},${gz}`;
+        if (!cellMap.has(k)) {
+          cellMap.set(k, { x: gx * 20 + 10, z: gz * 20 + 10 });
+        }
       }
-    }
+    });
 
-    if (nearRoute) {
-      this.hasNearbyBuildingTile = true;
-    }
+    const cells = Array.from(cellMap.values());
+    this.visibleBuildingTiles.set(modelScene, { geometricError, cells });
 
-    // Step 1: One-shot non-cumulative height calibration from flat roadside buildings only.
-    // Wait until GSI DEM terrain has settled so steep hillsides aren't mistaken for flat ground.
-    if (!this.calibrated && nearRoute) {
+    // Force immediate coverage re-check on next update() frame so OSM handoff feels instant
+    this.lastCoverageCheckMs = 0;
+
+    // 2. One-shot non-cumulative height calibration from flat roadside buildings on dense leaf tiles only.
+    // Never calibrate from sparse L0-L3 ancestor tiles (e.g. Yokohama 20-tower overview tiles)!
+    const isDenseTile = geometricError <= 25 || cells.length >= 25;
+    if (!this.calibrated && isDenseTile) {
       if (this.isTerrainReady && !this.isTerrainReady()) {
-        this.pendingCalibrationScenes.add(modelScene);
+        this.pendingCalibrationScenes.set(modelScene, geometricError);
       } else {
-        this.tryCalibrateFromFlatRoadside(modelScene);
+        this.tryCalibrateFromFlatRoadside(modelScene, geometricError);
       }
     }
 
-    // Step 2: Strip any PLATEAU building intruding into the drivable carriageway (once per tile scene).
+    // 3. Strip any PLATEAU building intruding into the drivable carriageway (once per tile scene).
     // sanitizeMeshRoadIntrusions already performs an O(1) broad-phase AABB vs road-bucket check.
     if (!this.sanitizedScenes.has(modelScene)) {
       this.sanitizedScenes.add(modelScene);
@@ -676,7 +805,8 @@ export class PlateauTilesManager {
     }
   }
 
-  private tryCalibrateFromFlatRoadside(modelScene: THREE.Object3D): void {
+  private tryCalibrateFromFlatRoadside(modelScene: THREE.Object3D, geometricError = 0): void {
+    if (geometricError > 25) return;
     const cellBottoms = new Map<string, { minY: number; groundY: number }>();
     const vPos = new THREE.Vector3();
 
@@ -738,6 +868,8 @@ export class PlateauTilesManager {
 
   public dispose(): void {
     this.disposed = true;
+    this.visibleBuildingTiles.clear();
+    this.pendingCalibrationScenes.clear();
     for (const item of this.tilesets) {
       try {
         this.transformGroup.remove(item.renderer.group);

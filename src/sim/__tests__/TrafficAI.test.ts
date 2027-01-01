@@ -417,4 +417,62 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(rear.state).toBe('yielding');
     expect(rear.speed).toBeLessThan(6.0);
   });
+
+  it('suppresses oncoming cars and spreads same-direction cars across all lanes on oneway=true carriageways', () => {
+    const onewayRoute = {
+      ...route,
+      samples: route.samples.map((s) => ({
+        ...s,
+        oneway: true,
+        lanes: 3,
+        roadWidth: 10.5,
+        yellowCenterLine: false,
+      })),
+    };
+    const traffic = new TrafficSimulation(onewayRoute, {
+      ...TEST_CONFIG,
+      trafficDensity: 100,
+    });
+
+    // Pre-seed an oncoming car to verify it is immediately cleared on oneway sections
+    traffic.agents.push({
+      id: 'legacy_oncoming',
+      kind: 'oncoming_car',
+      x: 0,
+      z: 0,
+      heading: Math.PI,
+      s: 220,
+      d: 2.0,
+      speed: 10,
+      targetSpeed: 10,
+      width: 1.75,
+      length: 4.3,
+      height: 1.5,
+      color: '#475569',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    });
+
+    const observedSameDirD: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      const t = i * 0.05;
+      traffic.step(0.05, t, makePlayer(100 + i * 0.6, -3.5, 12.0));
+      expect(traffic.agents.some((a) => a.kind === 'oncoming_car')).toBe(false);
+      for (const a of traffic.agents) {
+        if (a.kind === 'lead_car' || a.kind === 'rear_car') {
+          observedSameDirD.push(a.d);
+        }
+      }
+    }
+
+    // Should have spawned same-direction vehicles using the right side (d > 0) of the 3-lane oneway carriageway
+    expect(observedSameDirD.length).toBeGreaterThan(0);
+    expect(observedSameDirD.some((d) => d > 0.5)).toBe(true);
+  });
 });
+

@@ -67,6 +67,11 @@ export class VehiclePhysics {
   private computeDefaultLeftLaneD(samples: RouteSample[], s: number): number {
     const world = frenetToWorld(samples, s, 0);
     const halfRoad = world.sample.roadWidth / 2;
+    if (world.sample.oneway) {
+      const lanes = Math.max(1, Math.min(5, world.sample.lanes));
+      const laneW = world.sample.roadWidth / lanes;
+      return -halfRoad + laneW * 0.5;
+    }
     return -Math.max(1.05, Math.min(halfRoad - this.spec.width / 2 - 0.35, halfRoad * 0.52));
   }
 

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import type { RouteData, RouteFeature, RouteSample } from '../types/sim';
-import { rightFromHeading } from '../services/geoProjection';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import type { RouteData, RouteFeature, RouteSample, SurroundingRoadWay } from '../types/sim';
+import { headingFromDelta, rightFromHeading } from '../services/geoProjection';
 import type { SignalColor } from './TrafficAI';
 
 export interface SignalMeshHandle {
@@ -97,7 +98,9 @@ function createZebraTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createArrowTexture(kind: 'straight' | 'left' | 'right'): THREE.CanvasTexture {
+type ArrowKind = 'straight' | 'left' | 'right' | 'straight_left' | 'straight_right';
+
+function createArrowTexture(kind: ArrowKind): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 128;
   canvas.height = 256;
@@ -105,39 +108,69 @@ function createArrowTexture(kind: 'straight' | 'left' | 'right'): THREE.CanvasTe
   ctx.clearRect(0, 0, 128, 256);
   ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
   ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)';
-  ctx.lineWidth = 18;
+  ctx.lineWidth = 16;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  const drawStraight = (cx: number) => {
+    ctx.beginPath();
+    ctx.moveTo(cx, 224);
+    ctx.lineTo(cx, 58);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx, 22);
+    ctx.lineTo(cx - 28, 76);
+    ctx.lineTo(cx + 28, 76);
+    ctx.closePath();
+    ctx.fill();
+  };
+
+  const drawTurn = (cx: number, dir: -1 | 1, yTurn = 112) => {
+    ctx.beginPath();
+    ctx.moveTo(cx, 224);
+    ctx.lineTo(cx, yTurn + 26);
+    ctx.quadraticCurveTo(cx, yTurn, cx + dir * 28, yTurn);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx + dir * 48, yTurn);
+    ctx.lineTo(cx + dir * 18, yTurn - 28);
+    ctx.lineTo(cx + dir * 18, yTurn + 28);
+    ctx.closePath();
+    ctx.fill();
+  };
+
   if (kind === 'straight') {
-    ctx.beginPath();
-    ctx.moveTo(64, 224);
-    ctx.lineTo(64, 58);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(64, 22);
-    ctx.lineTo(30, 80);
-    ctx.lineTo(98, 80);
-    ctx.closePath();
-    ctx.fill();
+    drawStraight(64);
+  } else if (kind === 'left') {
+    drawTurn(68, -1, 82);
+  } else if (kind === 'right') {
+    drawTurn(60, 1, 82);
+  } else if (kind === 'straight_left') {
+    drawStraight(76);
+    drawTurn(76, -1, 128);
   } else {
-    const dir = kind === 'right' ? 1 : -1;
-    ctx.beginPath();
-    ctx.moveTo(64, 224);
-    ctx.lineTo(64, 120);
-    ctx.quadraticCurveTo(64, 78, 64 + dir * 32, 78);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(64 + dir * 52, 78);
-    ctx.lineTo(64 + dir * 18, 44);
-    ctx.lineTo(64 + dir * 18, 112);
-    ctx.closePath();
-    ctx.fill();
+    drawStraight(52);
+    drawTurn(52, 1, 128);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.needsUpdate = true;
   return tex;
+}
+
+function normalizeGeoForMerge(geo: THREE.BufferGeometry): THREE.BufferGeometry {
+  const out = geo.index ? geo.toNonIndexed() : geo;
+  if (!out.getAttribute('normal')) out.computeVertexNormals();
+  const pos = out.getAttribute('position');
+  if (!out.getAttribute('uv')) {
+    out.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(pos.count * 2), 2));
+  }
+  for (const key of Object.keys(out.attributes)) {
+    if (key !== 'position' && key !== 'normal' && key !== 'uv') {
+      out.deleteAttribute(key);
+    }
+  }
+  return out;
 }
 
 function buildRibbonGeometry(
@@ -259,8 +292,12 @@ export class RoadBuilder {
 
     this.buildRoadSurfaces(activeSamples, isRain);
     this.buildLaneMarkings(activeSamples);
+    if (route.surroundingRoads && route.surroundingRoads.length > 0) {
+      this.buildSurroundingRoads(route.surroundingRoads, activeSamples, isRain);
+      this.buildDualCarriagewayMedians(activeSamples, route.surroundingRoads, route.features);
+    }
     this.buildRoadsideFurniture(activeSamples);
-    this.buildFeatures(route.features, activeSamples, minS, maxS);
+    this.buildFeatures(route.features, activeSamples, minS, maxS, route.surroundingRoads);
   }
 
   private buildRoadSurfaces(samples: RouteSample[], isRain: boolean): void {
@@ -363,39 +400,339 @@ export class RoadBuilder {
     this.group.add(new THREE.Mesh(leftEdgeGeo, whiteMat));
     this.group.add(new THREE.Mesh(rightEdgeGeo, whiteMat));
 
-    // Center line (Japanese yellow solid on shopping/arterial, white dashed on medium roads, none on narrow alleys < 5.2m)
+    const whiteDashGeos: THREE.BufferGeometry[] = [];
+    const yellowLineGeos: THREE.BufferGeometry[] = [];
+
     for (let i = 0; i < samples.length - 1; i++) {
       const a = samples[i];
       const b = samples[i + 1];
-      if (a.roadWidth < 5.3) continue;
-      if (a.yellowCenterLine) {
-        const segGeo = buildRibbonGeometry([a, b], () => -0.09, () => 0.09, 0.036);
-        this.group.add(new THREE.Mesh(segGeo, yellowMat));
-      } else if (Math.floor(a.s / 5) % 2 === 0) {
-        const segGeo = buildRibbonGeometry([a, b], () => -0.08, () => 0.08, 0.036);
-        this.group.add(new THREE.Mesh(segGeo, whiteMat));
+
+      if (a.oneway) {
+        // True one-way carriageway: NO yellow 2-way centerline!
+        // Divide full roadWidth [-rw/2, +rw/2] into `a.lanes` equal same-direction lanes.
+        const totalLanes = Math.max(1, Math.min(5, a.lanes));
+        if (totalLanes >= 2 && Math.floor(a.s / 6) % 2 === 0) {
+          for (let k = 1; k < totalLanes; k++) {
+            const frac = k / totalLanes;
+            whiteDashGeos.push(
+              normalizeGeoForMerge(
+                buildRibbonGeometry(
+                  [a, b],
+                  (s) => -s.roadWidth * 0.5 + s.roadWidth * frac - 0.075,
+                  (s) => -s.roadWidth * 0.5 + s.roadWidth * frac + 0.075,
+                  0.036,
+                ),
+              ),
+            );
+          }
+        }
+        continue;
       }
 
-      // Multi-lane divider dashed lines (supports 片側2車線 = 4 lanes AND 片側3車線 = 6 lanes!)
+      // Two-way road centerline
+      if (a.roadWidth < 5.3) continue;
+      if (a.yellowCenterLine) {
+        yellowLineGeos.push(
+          normalizeGeoForMerge(buildRibbonGeometry([a, b], () => -0.09, () => 0.09, 0.036)),
+        );
+      } else if (Math.floor(a.s / 5) % 2 === 0) {
+        whiteDashGeos.push(
+          normalizeGeoForMerge(buildRibbonGeometry([a, b], () => -0.08, () => 0.08, 0.036)),
+        );
+      }
+
+      // Two-way multi-lane divider dashed lines (片側2車線 = 4 lanes, 片側3車線 = 6 lanes)
       const lanesPerDir = Math.floor(a.lanes / 2);
       if (lanesPerDir >= 2 && Math.floor(a.s / 6) % 2 === 0) {
         for (let k = 1; k < lanesPerDir; k++) {
           const frac = k / lanesPerDir;
-          const lDiv = buildRibbonGeometry(
-            [a, b],
-            (s) => -s.roadWidth * 0.5 * frac - 0.07,
-            (s) => -s.roadWidth * 0.5 * frac + 0.07,
-            0.036,
+          whiteDashGeos.push(
+            normalizeGeoForMerge(
+              buildRibbonGeometry(
+                [a, b],
+                (s) => -s.roadWidth * 0.5 * frac - 0.07,
+                (s) => -s.roadWidth * 0.5 * frac + 0.07,
+                0.036,
+              ),
+            ),
+            normalizeGeoForMerge(
+              buildRibbonGeometry(
+                [a, b],
+                (s) => s.roadWidth * 0.5 * frac - 0.07,
+                (s) => s.roadWidth * 0.5 * frac + 0.07,
+                0.036,
+              ),
+            ),
           );
-          const rDiv = buildRibbonGeometry(
-            [a, b],
-            (s) => s.roadWidth * 0.5 * frac - 0.07,
-            (s) => s.roadWidth * 0.5 * frac + 0.07,
-            0.036,
-          );
-          this.group.add(new THREE.Mesh(lDiv, whiteMat));
-          this.group.add(new THREE.Mesh(rDiv, whiteMat));
         }
+      }
+    }
+
+    if (whiteDashGeos.length > 0) {
+      const merged = mergeGeometries(whiteDashGeos, false);
+      for (const g of whiteDashGeos) g.dispose();
+      if (merged) this.group.add(new THREE.Mesh(merged, whiteMat));
+    }
+    if (yellowLineGeos.length > 0) {
+      const merged = mergeGeometries(yellowLineGeos, false);
+      for (const g of yellowLineGeos) g.dispose();
+      if (merged) this.group.add(new THREE.Mesh(merged, yellowMat));
+    }
+  }
+
+  /**
+   * Render surrounding real OSM road network (parallel opposite dual-carriageways + real-angle
+   * intersecting streets) batched into ~4 draw calls at y+0.014 (6mm below ego road to avoid Z-fighting).
+   */
+  private buildSurroundingRoads(
+    surroundingRoads: SurroundingRoadWay[],
+    activeSamples: RouteSample[],
+    isRain: boolean,
+  ): void {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const s of activeSamples) {
+      if (s.x < minX) minX = s.x;
+      if (s.x > maxX) maxX = s.x;
+      if (s.z < minZ) minZ = s.z;
+      if (s.z > maxZ) maxZ = s.z;
+    }
+    const pad = 125;
+
+    const asphaltGeos: THREE.BufferGeometry[] = [];
+    const sidewalkGeos: THREE.BufferGeometry[] = [];
+    const whiteGeos: THREE.BufferGeometry[] = [];
+    const yellowGeos: THREE.BufferGeometry[] = [];
+
+    const pushSegQuad = (
+      target: THREE.BufferGeometry[],
+      ax: number,
+      ay: number,
+      az: number,
+      bx: number,
+      by: number,
+      bz: number,
+      rx: number,
+      rz: number,
+      offL: number,
+      offR: number,
+      yOff: number,
+    ) => {
+      const pos = new Float32Array([
+        ax + rx * offL, ay + yOff, az + rz * offL,
+        ax + rx * offR, ay + yOff, az + rz * offR,
+        bx + rx * offL, by + yOff, bz + rz * offL,
+        ax + rx * offR, ay + yOff, az + rz * offR,
+        bx + rx * offR, by + yOff, bz + rz * offR,
+        bx + rx * offL, by + yOff, bz + rz * offL,
+      ]);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute(
+        'normal',
+        new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3),
+      );
+      geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(12), 2));
+      target.push(geo);
+    };
+
+    for (const way of surroundingRoads) {
+      const pts = way.points;
+      if (pts.length < 2) continue;
+      const halfW = way.roadWidth * 0.5;
+      let distAccum = 0;
+
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        if (
+          Math.max(a.x, b.x) < minX - pad ||
+          Math.min(a.x, b.x) > maxX + pad ||
+          Math.max(a.z, b.z) < minZ - pad ||
+          Math.min(a.z, b.z) > maxZ + pad
+        ) {
+          continue;
+        }
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.4) continue;
+        const hdg = headingFromDelta(dx, dz);
+        const { rx, rz } = rightFromHeading(hdg);
+
+        // Asphalt surface at y + 0.014 (6mm below ego road y + 0.020)
+        pushSegQuad(asphaltGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, -halfW, halfW, 0.014);
+
+        // Flanking sidewalks for arterial/shopping surrounding roads
+        if (way.hasSidewalk) {
+          const swW = 1.6;
+          pushSegQuad(sidewalkGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, -halfW - swW, -halfW, 0.068);
+          pushSegQuad(sidewalkGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, halfW, halfW + swW, 0.068);
+        }
+
+        // White edge lines
+        pushSegQuad(whiteGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, -halfW + 0.14, -halfW + 0.28, 0.026);
+        pushSegQuad(whiteGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, halfW - 0.28, halfW - 0.14, 0.026);
+
+        // Centerline / lane dividers
+        if (way.oneway) {
+          const totalLanes = Math.max(1, Math.min(5, way.lanes));
+          if (totalLanes >= 2 && Math.floor(distAccum / 6) % 2 === 0) {
+            for (let k = 1; k < totalLanes; k++) {
+              const off = -halfW + way.roadWidth * (k / totalLanes);
+              pushSegQuad(whiteGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, off - 0.07, off + 0.07, 0.027);
+            }
+          }
+        } else if (way.roadWidth >= 5.3) {
+          if (way.yellowCenterLine) {
+            pushSegQuad(yellowGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, -0.08, 0.08, 0.027);
+          } else if (Math.floor(distAccum / 6) % 2 === 0) {
+            pushSegQuad(whiteGeos, a.x, a.y, a.z, b.x, b.y, b.z, rx, rz, -0.07, 0.07, 0.027);
+          }
+        }
+
+        distAccum += len;
+      }
+    }
+
+    const addMerged = (geos: THREE.BufferGeometry[], mat: THREE.Material) => {
+      if (geos.length === 0) return;
+      const merged = mergeGeometries(geos, false);
+      for (const g of geos) g.dispose();
+      if (merged) this.group.add(new THREE.Mesh(merged, mat));
+    };
+
+    addMerged(
+      asphaltGeos,
+      new THREE.MeshStandardMaterial({
+        color: isRain ? 0x2c323b : 0x3b414b,
+        roughness: isRain ? 0.3 : 0.9,
+        metalness: isRain ? 0.2 : 0.04,
+      }),
+    );
+    addMerged(
+      sidewalkGeos,
+      new THREE.MeshStandardMaterial({ color: 0xb6bec8, roughness: 0.92 }),
+    );
+    addMerged(whiteGeos, new THREE.MeshBasicMaterial({ color: 0xe2e8f0 }));
+    addMerged(yellowGeos, new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
+  }
+
+  /**
+   * Generate raised concrete curbs + landscaped green central medians between our oneway=yes
+   * carriageway and its parallel opposite carriageway, opening cleanly (+/-14m) at junctions.
+   */
+  private buildDualCarriagewayMedians(
+    activeSamples: RouteSample[],
+    surroundingRoads: SurroundingRoadWay[],
+    features: RouteFeature[],
+  ): void {
+    const oppWays = surroundingRoads.filter((w) => w.isOppositeCarriageway && w.points.length >= 2);
+    if (oppWays.length === 0) return;
+
+    const junctionFeatures = features.filter(
+      (f) =>
+        f.kind === 'traffic_signal' ||
+        f.kind === 'crosswalk' ||
+        f.kind === 'turn_left' ||
+        f.kind === 'turn_right' ||
+        f.kind === 'stop_sign',
+    );
+
+    const curbGeos: THREE.BufferGeometry[] = [];
+    const shrubGeos: THREE.BufferGeometry[] = [];
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+
+    for (let i = 0; i < activeSamples.length - 1; i++) {
+      const a = activeSamples[i];
+      const b = activeSamples[i + 1];
+      if (!a.oneway) continue;
+
+      // Leave clean opening (+/-14m) around intersections, crosswalks, and turns
+      let nearJunction = false;
+      for (let fi = 0; fi < junctionFeatures.length; fi++) {
+        if (Math.abs(junctionFeatures[fi].s - a.s) < 14) {
+          nearJunction = true;
+          break;
+        }
+      }
+      if (nearJunction) continue;
+
+      const { rx, rz } = rightFromHeading(a.heading);
+      const egoHalfW = a.roadWidth * 0.5;
+      let bestGap = Infinity;
+      let bestMedOffset = 0;
+
+      // Find nearest opposite-carriageway segment on our right side (d > 0)
+      for (let wi = 0; wi < oppWays.length; wi++) {
+        const way = oppWays[wi];
+        const oppHalfW = way.roadWidth * 0.5;
+        const pts = way.points;
+        for (let pi = 0; pi < pts.length - 1; pi++) {
+          const p0 = pts[pi];
+          const p1 = pts[pi + 1];
+          const mx = (p0.x + p1.x) * 0.5;
+          const mz = (p0.z + p1.z) * 0.5;
+          const dx = mx - a.x;
+          const dz = mz - a.z;
+          const along = dx * Math.sin(a.heading) - dz * Math.cos(a.heading);
+          if (Math.abs(along) > 22) continue;
+          const lateral = dx * rx + dz * rz;
+          if (lateral <= egoHalfW + 0.5) continue;
+          const gap = lateral - egoHalfW - oppHalfW;
+          if (gap >= 0.7 && gap <= 6.8 && gap < bestGap) {
+            bestGap = gap;
+            bestMedOffset = egoHalfW + gap * 0.5;
+          }
+        }
+      }
+
+      if (!Number.isFinite(bestGap)) continue;
+
+      const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+      if (segLen < 0.5) continue;
+      const medW = Math.max(0.55, Math.min(4.6, bestGap - 0.15));
+      const cx = (a.x + b.x) * 0.5 + rx * bestMedOffset;
+      const cz = (a.z + b.z) * 0.5 + rz * bestMedOffset;
+      const cy = ((a.y ?? 0) + (b.y ?? 0)) * 0.5;
+
+      q.setFromAxisAngle(yAxis, -a.heading);
+      const curbBox = new THREE.BoxGeometry(medW, 0.24, segLen + 0.25);
+      m4.compose(new THREE.Vector3(cx, cy + 0.12, cz), q, new THREE.Vector3(1, 1, 1));
+      curbBox.applyMatrix4(m4);
+      curbGeos.push(normalizeGeoForMerge(curbBox));
+      curbBox.dispose();
+
+      // Landscaped green shrub belt when median is wide enough (>= 1.1m)
+      if (medW >= 1.05) {
+        const shrubBox = new THREE.BoxGeometry(medW * 0.62, 0.52, segLen * 0.92);
+        m4.compose(new THREE.Vector3(cx, cy + 0.44, cz), q, new THREE.Vector3(1, 1, 1));
+        shrubBox.applyMatrix4(m4);
+        shrubGeos.push(normalizeGeoForMerge(shrubBox));
+        shrubBox.dispose();
+      }
+    }
+
+    if (curbGeos.length > 0) {
+      const merged = mergeGeometries(curbGeos, false);
+      for (const g of curbGeos) g.dispose();
+      if (merged) {
+        this.group.add(
+          new THREE.Mesh(merged, new THREE.MeshStandardMaterial({ color: 0xbec5ce, roughness: 0.92 })),
+        );
+      }
+    }
+    if (shrubGeos.length > 0) {
+      const merged = mergeGeometries(shrubGeos, false);
+      for (const g of shrubGeos) g.dispose();
+      if (merged) {
+        this.group.add(
+          new THREE.Mesh(merged, new THREE.MeshStandardMaterial({ color: 0x2f6b3c, roughness: 0.95 })),
+        );
       }
     }
   }
@@ -469,6 +806,7 @@ export class RoadBuilder {
     samples: RouteSample[],
     minS: number,
     maxS: number,
+    surroundingRoads?: SurroundingRoadWay[],
   ): void {
     const stopLineMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
     const zebraTex = createZebraTexture();
@@ -487,7 +825,40 @@ export class RoadBuilder {
     const straightArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('straight'), transparent: true });
     const leftArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('left'), transparent: true });
     const rightArrowMat = new THREE.MeshBasicMaterial({ map: createArrowTexture('right'), transparent: true });
+    const straightLeftArrowMat = new THREE.MeshBasicMaterial({
+      map: createArrowTexture('straight_left'),
+      transparent: true,
+    });
+    const straightRightArrowMat = new THREE.MeshBasicMaterial({
+      map: createArrowTexture('straight_right'),
+      transparent: true,
+    });
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.35, roughness: 0.5 });
+
+    const nonOppositeRoads = (surroundingRoads ?? []).filter((w) => !w.isOppositeCarriageway);
+    const hasRealCrossRoadNear = (fx: number, fz: number): boolean => {
+      for (let wi = 0; wi < nonOppositeRoads.length; wi++) {
+        const pts = nonOppositeRoads[wi].points;
+        for (let i = 0; i < pts.length; i++) {
+          if (Math.hypot(pts[i].x - fx, pts[i].z - fz) < 26) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const resolveArrowMat = (turnTag?: string): THREE.MeshBasicMaterial => {
+      if (!turnTag) return straightArrowMat;
+      const hasLeft = turnTag.includes('left');
+      const hasRight = turnTag.includes('right');
+      const hasThrough = turnTag.includes('through');
+      if (hasLeft && hasThrough) return straightLeftArrowMat;
+      if (hasRight && hasThrough) return straightRightArrowMat;
+      if (hasLeft) return leftArrowMat;
+      if (hasRight) return rightArrowMat;
+      return straightArrowMat;
+    };
 
     for (let idx = 0; idx < features.length; idx++) {
       const f = features[idx];
@@ -505,83 +876,93 @@ export class RoadBuilder {
       anchor.rotation.set(Math.atan(nearest.grade ?? 0), -f.heading, 0);
 
       if (f.kind === 'stop_sign' || f.kind === 'traffic_signal' || f.kind === 'turn_left' || f.kind === 'turn_right') {
-        // Real 3D intersecting cross road extending left & right with markings & sidewalks (no longer just a stub!)
-        const crossLen = 84;
-        const crossW = Math.max(6.2, Math.min(11.5, rw * 0.85));
-        const zCenter = -crossW * 0.45;
-        const crossRoad = new THREE.Mesh(new THREE.PlaneGeometry(crossLen, crossW), crossRoadMat);
-        crossRoad.rotation.x = -Math.PI / 2;
-        crossRoad.position.set(0, 0.015, zCenter);
-        anchor.add(crossRoad);
+        // Only draw synthetic 90-degree dummy cross-road when real OSM surrounding streets aren't already present!
+        if (!hasRealCrossRoadNear(f.x, f.z)) {
+          const crossLen = 84;
+          const crossW = Math.max(6.2, Math.min(11.5, rw * 0.85));
+          const zCenter = -crossW * 0.45;
+          const crossRoad = new THREE.Mesh(new THREE.PlaneGeometry(crossLen, crossW), crossRoadMat);
+          crossRoad.rotation.x = -Math.PI / 2;
+          crossRoad.position.set(0, 0.015, zCenter);
+          anchor.add(crossRoad);
 
-        // Edge lines on both sides of the cross street (split outside main junction box)
-        const armLen = (crossLen - rw) / 2;
-        if (armLen > 2) {
-          for (const side of [-1, 1] as const) {
-            const cx = side * (rw / 2 + armLen / 2);
-            for (const edgeSide of [-1, 1] as const) {
-              const edge = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 0.14), stopLineMat);
-              edge.rotation.x = -Math.PI / 2;
-              edge.position.set(cx, 0.032, zCenter + edgeSide * (crossW / 2 - 0.2));
-              anchor.add(edge);
+          // Edge lines on both sides of the cross street (split outside main junction box)
+          const armLen = (crossLen - rw) / 2;
+          if (armLen > 2) {
+            for (const side of [-1, 1] as const) {
+              const cx = side * (rw / 2 + armLen / 2);
+              for (const edgeSide of [-1, 1] as const) {
+                const edge = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 0.14), stopLineMat);
+                edge.rotation.x = -Math.PI / 2;
+                edge.position.set(cx, 0.032, zCenter + edgeSide * (crossW / 2 - 0.2));
+                anchor.add(edge);
+              }
+              // Cross street centerline
+              const center = new THREE.Mesh(
+                new THREE.PlaneGeometry(armLen, 0.14),
+                nearest.yellowCenterLine ? yellowLineMat : stopLineMat,
+              );
+              center.rotation.x = -Math.PI / 2;
+              center.position.set(cx, 0.032, zCenter);
+              anchor.add(center);
+              // Cross street flanking sidewalks
+              for (const swSide of [-1, 1] as const) {
+                const sw = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 1.6), crossSidewalkMat);
+                sw.rotation.x = -Math.PI / 2;
+                sw.position.set(cx, 0.075, zCenter + swSide * (crossW / 2 + 0.8));
+                anchor.add(sw);
+              }
             }
-            // Cross street centerline
-            const center = new THREE.Mesh(
-              new THREE.PlaneGeometry(armLen, 0.14),
-              nearest.yellowCenterLine ? yellowLineMat : stopLineMat,
-            );
-            center.rotation.x = -Math.PI / 2;
-            center.position.set(cx, 0.032, zCenter);
-            anchor.add(center);
-            // Cross street flanking sidewalks
-            for (const swSide of [-1, 1] as const) {
-              const sw = new THREE.Mesh(new THREE.PlaneGeometry(armLen, 1.6), crossSidewalkMat);
-              sw.rotation.x = -Math.PI / 2;
-              sw.position.set(cx, 0.075, zCenter + swSide * (crossW / 2 + 0.8));
-              anchor.add(sw);
+          }
+
+          // At 90° turns, also draw a straight-ahead continuation road on synthetic courses
+          if (f.kind === 'turn_left' || f.kind === 'turn_right') {
+            const contLen = 44;
+            const contW = Math.min(9.5, rw);
+            const cont = new THREE.Mesh(new THREE.PlaneGeometry(contW, contLen), crossRoadMat);
+            cont.rotation.x = -Math.PI / 2;
+            cont.position.set(0, 0.014, zCenter - crossW / 2 - contLen / 2);
+            anchor.add(cont);
+            for (const eSide of [-1, 1] as const) {
+              const ce = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
+              ce.rotation.x = -Math.PI / 2;
+              ce.position.set(eSide * (contW / 2 - 0.2), 0.032, zCenter - crossW / 2 - contLen / 2);
+              anchor.add(ce);
             }
+            const cc = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
+            cc.rotation.x = -Math.PI / 2;
+            cc.position.set(0, 0.032, zCenter - crossW / 2 - contLen / 2);
+            anchor.add(cc);
           }
         }
 
-        // At 90° turns, also draw a straight-ahead continuation road so it reads as a true 4-way/T intersection!
-        if (f.kind === 'turn_left' || f.kind === 'turn_right') {
-          const contLen = 44;
-          const contW = Math.min(9.5, rw);
-          const cont = new THREE.Mesh(new THREE.PlaneGeometry(contW, contLen), crossRoadMat);
-          cont.rotation.x = -Math.PI / 2;
-          cont.position.set(0, 0.014, zCenter - crossW / 2 - contLen / 2);
-          anchor.add(cont);
-          for (const eSide of [-1, 1] as const) {
-            const ce = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
-            ce.rotation.x = -Math.PI / 2;
-            ce.position.set(eSide * (contW / 2 - 0.2), 0.032, zCenter - crossW / 2 - contLen / 2);
-            anchor.add(ce);
-          }
-          const cc = new THREE.Mesh(new THREE.PlaneGeometry(0.14, contLen), stopLineMat);
-          cc.rotation.x = -Math.PI / 2;
-          cc.position.set(0, 0.032, zCenter - crossW / 2 - contLen / 2);
-          anchor.add(cc);
-        }
+        // Dedicated lane arrows & solid lane-change restriction lines on multi-lane approaches
+        const isOneway = Boolean(nearest.oneway);
+        const lanesInDir = isOneway
+          ? Math.max(1, Math.min(5, nearest.lanes))
+          : Math.max(1, Math.floor(nearest.lanes / 2));
+        const dirSpanW = isOneway ? rw : rw * 0.5;
 
-        // Dedicated lane arrows & solid lane-change restriction lines on multi-lane approaches (片側2/3車線)
-        const lanesPerDir = Math.floor(nearest.lanes / 2);
-        if (lanesPerDir >= 2) {
-          const laneW = (rw / 2) / lanesPerDir;
-          // Solid yellow/white lane boundary for last 22m before intersection (進路変更禁止区間)
-          for (let k = 1; k < lanesPerDir; k++) {
-            const solidX = -rw * 0.5 * (k / lanesPerDir);
-            const solid = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 22), yellowLineMat);
+        if (lanesInDir >= 2) {
+          const laneW = dirSpanW / lanesInDir;
+          // Solid yellow lane boundary for last 28m before intersection (進路変更禁止区間)
+          for (let k = 1; k < lanesInDir; k++) {
+            const solidX = -rw * 0.5 + laneW * k;
+            const solid = new THREE.Mesh(new THREE.PlaneGeometry(0.15, 26), yellowLineMat);
             solid.rotation.x = -Math.PI / 2;
-            solid.position.set(solidX, 0.038, 13.5);
+            solid.position.set(solidX, 0.038, 16);
             anchor.add(solid);
           }
-          // Directional arrows painted at 15m and 34m before stop line
+          // Directional arrows painted at 15m and 34m before stop line (using real OSM turn:lanes when available!)
+          const hasExplicitTurnLanes =
+            Array.isArray(nearest.turnLanes) && nearest.turnLanes.length === lanesInDir;
           for (const az of [15, 34]) {
-            for (let li = 0; li < lanesPerDir; li++) {
-              // li = 0 is leftmost lane, li = lanesPerDir - 1 is innermost (right-turn lane)
+            for (let li = 0; li < lanesInDir; li++) {
               const lx = -rw / 2 + laneW * (li + 0.5);
               let mat = straightArrowMat;
-              if (li === lanesPerDir - 1 && (f.kind === 'turn_right' || f.kind === 'traffic_signal')) {
+              if (hasExplicitTurnLanes) {
+                mat = resolveArrowMat(nearest.turnLanes![li]);
+              } else if (li === lanesInDir - 1 && (f.kind === 'turn_right' || f.kind === 'traffic_signal')) {
                 mat = rightArrowMat; // 右折専用レーン
               } else if (li === 0 && f.kind === 'turn_left') {
                 mat = leftArrowMat; // 左折専用レーン
@@ -593,29 +974,27 @@ export class RoadBuilder {
             }
           }
         } else if (f.kind === 'turn_left' || f.kind === 'turn_right') {
-          // Single-lane turn approach arrow
           const mat = f.kind === 'turn_right' ? rightArrowMat : leftArrowMat;
           const arrow = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 3.0), mat);
           arrow.rotation.x = -Math.PI / 2;
-          arrow.position.set(-rw * 0.25, 0.043, 14);
+          arrow.position.set(isOneway ? 0 : -rw * 0.25, 0.043, 14);
           anchor.add(arrow);
         }
       }
 
       if (f.kind === 'stop_sign') {
-        // White stop line across left lane
-        const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(rw * 0.48, 0.45), stopLineMat);
+        const stopW = nearest.oneway ? rw * 0.92 : rw * 0.48;
+        const stopX = nearest.oneway ? 0 : -rw * 0.25;
+        const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(stopW, 0.45), stopLineMat);
         stopLine.rotation.x = -Math.PI / 2;
-        stopLine.position.set(-rw * 0.25, 0.04, 1.2);
+        stopLine.position.set(stopX, 0.04, 1.2);
         anchor.add(stopLine);
 
-        // "止まれ" stencil painted in left lane
         const stencil = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 3.2), tomareMat);
         stencil.rotation.x = -Math.PI / 2;
-        stencil.position.set(-rw * 0.25, 0.042, 3.6);
+        stencil.position.set(stopX, 0.042, 3.6);
         anchor.add(stencil);
 
-        // Red inverted triangle sign pole on left edge
         const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.8, 8), poleMat);
         pole.position.set(-rw / 2 - 0.45, 1.4, 1.0);
         anchor.add(pole);
@@ -631,9 +1010,11 @@ export class RoadBuilder {
         zebra.position.set(0, 0.041, 0);
         anchor.add(zebra);
 
-        const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(rw * 0.48, 0.42), stopLineMat);
+        const stopW = nearest.oneway ? rw * 0.92 : rw * 0.48;
+        const stopX = nearest.oneway ? 0 : -rw * 0.25;
+        const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(stopW, 0.42), stopLineMat);
         stopLine.rotation.x = -Math.PI / 2;
-        stopLine.position.set(-rw * 0.25, 0.041, 3.1);
+        stopLine.position.set(stopX, 0.041, 3.1);
         anchor.add(stopLine);
       }
 

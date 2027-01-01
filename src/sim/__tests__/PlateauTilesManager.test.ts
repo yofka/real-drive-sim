@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import {
+  computeDynamicOsmHandoff,
   computeFlatRoadsideHeightCorrection,
+  evaluatePlateauLocalCoverage,
   sanitizeMeshRoadIntrusions,
 } from '../PlateauTilesManager';
 import type { RouteSample } from '../../types/sim';
@@ -128,4 +130,66 @@ describe('PlateauTilesManager road sanitizer & flat-roadside calibration', () =>
     // Too few buildings for a 36m jump (< 8) -> rejected safely
     expect(computeFlatRoadsideHeightCorrection([-36.5, -36.6, -36.4, -36.7])).toBeNull();
   });
+
+  it('rejects sparse distant ancestor tiles (Yokohama L0-L3) and accepts dense local leaf tiles (L4)', () => {
+    const focus = { x: 0, z: -200 };
+
+    // Sparse L0-L3 ancestor tile (geometricError = 120, only distant landmark towers 600m-2500m away + 1 cell nearby)
+    const sparseAncestor = [
+      {
+        geometricError: 120,
+        cells: [
+          { x: 10, z: -210 },
+          { x: 800, z: -900 },
+          { x: -1200, z: 400 },
+          { x: 1500, z: -1800 },
+        ],
+      },
+    ];
+    const sparseResult = evaluatePlateauLocalCoverage(sparseAncestor, focus, 180);
+    expect(sparseResult.activeLeafBuildingTiles).toBe(0);
+    expect(sparseResult.localBuildingCells).toBe(1);
+    expect(sparseResult.hasDenseLocalCoverage).toBe(false);
+
+    // Dense L4 leaf tile (geometricError = 0, >= 4 occupied 20m cells around Izumicho intersection)
+    const denseLeaf = [
+      {
+        geometricError: 0,
+        cells: [
+          { x: -30, z: -190 },
+          { x: 30, z: -190 },
+          { x: -30, z: -230 },
+          { x: 30, z: -230 },
+          { x: 50, z: -250 },
+        ],
+      },
+    ];
+    const denseResult = evaluatePlateauLocalCoverage(denseLeaf, focus, 180);
+    expect(denseResult.activeLeafBuildingTiles).toBe(1);
+    expect(denseResult.localBuildingCells).toBe(5);
+    expect(denseResult.hasDenseLocalCoverage).toBe(true);
+  });
+
+  it('applies immediate PLATEAU activation and 1.2s hysteresis before OSM fallback across tile boundaries', () => {
+    // Initially OSM fallback (false) -> dense coverage arrives -> immediate switch to PLATEAU
+    const s1 = computeDynamicOsmHandoff(false, true, 1000, null, 1200);
+    expect(s1).toEqual({ plateauActive: true, lowCoverageSinceMs: null });
+
+    // Crosses L4 tile boundary -> coverage briefly drops at t=2000 -> hold PLATEAU
+    const s2 = computeDynamicOsmHandoff(true, false, 2000, null, 1200);
+    expect(s2).toEqual({ plateauActive: true, lowCoverageSinceMs: 2000 });
+
+    // Still within 1.2s hysteresis window at t=2900 -> keep PLATEAU
+    const s3 = computeDynamicOsmHandoff(true, false, 2900, s2.lowCoverageSinceMs, 1200);
+    expect(s3).toEqual({ plateauActive: true, lowCoverageSinceMs: 2000 });
+
+    // Past 1.2s hysteresis window at t=3250 -> fall back to OSM buildings
+    const s4 = computeDynamicOsmHandoff(true, false, 3250, s3.lowCoverageSinceMs, 1200);
+    expect(s4).toEqual({ plateauActive: false, lowCoverageSinceMs: null });
+
+    // If coverage recovers before 1.2s -> resets timer cleanly
+    const s5 = computeDynamicOsmHandoff(true, true, 2800, s2.lowCoverageSinceMs, 1200);
+    expect(s5).toEqual({ plateauActive: true, lowCoverageSinceMs: null });
+  });
 });
+

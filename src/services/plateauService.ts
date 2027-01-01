@@ -100,8 +100,17 @@ async function probePlateauTileset(
       probeCache.set(tilesetUrl, false);
       return false;
     }
-    const json = (await res.json()) as { root?: unknown };
-    const valid = Boolean(json && typeof json === 'object' && json.root);
+    const json = (await res.json()) as {
+      root?: { content?: unknown; children?: unknown[] };
+    };
+    const root = json?.root;
+    // PLATEAU Composite API returns HTTP 200 with empty `{ root: { children: [] } }` for
+    // unavailable feature types (e.g. Yokohama 14102 brid/frn/veg) -> reject empty trees!
+    const valid = Boolean(
+      root &&
+        typeof root === 'object' &&
+        (Boolean(root.content) || (Array.isArray(root.children) && root.children.length > 0)),
+    );
     probeCache.set(tilesetUrl, valid);
     return valid;
   } catch {
@@ -111,9 +120,9 @@ async function probePlateauTileset(
 
 /**
  * Resolve available PLATEAU 3D Tiles datasets along a real-world route.
- * Samples start, midpoint, and end coordinates, maps them to unique 5-digit JIS municipality
- * codes (up to 3), and probes the official PLATEAU Composite 3D Tiles API for available
- * building (bldg) and optional bridge/furniture/vegetation (brid/frn/veg) datasets.
+ * Samples up to 6 stations along the route (~800m intervals), maps them to unique 5-digit JIS
+ * municipality codes (up to 4, covering ward boundaries like Yokohama Nishi-ku <-> Kanagawa-ku),
+ * and probes the official PLATEAU Composite 3D Tiles API for non-empty datasets.
  */
 export async function resolvePlateauDatasetsForRoute(
   samples: RouteSample[],
@@ -134,15 +143,21 @@ export async function resolvePlateauDatasetsForRoute(
   const textured = options.textured ?? true;
   const bldgLod: 'maxlod2' | 'maxlod3' = preset === 'plateau_ultra' ? 'maxlod3' : 'maxlod2';
 
-  // Pick up to 3 representative stations (start, mid, end) to cover cross-municipality routes
+  // Pick up to 6 representative stations along the route (~800m spacing) so cross-ward routes never miss a ward
   const probePoints: GeoPoint[] = [];
-  const idxs =
-    samples.length >= 3
-      ? [0, Math.floor(samples.length / 2), samples.length - 1]
-      : [0];
-  for (const idx of idxs) {
-    const s = samples[idx];
-    if (s) probePoints.push({ lat: s.lat, lng: s.lng });
+  const totalLen = samples[samples.length - 1]?.s ?? 0;
+  const probeCount = Math.max(1, Math.min(6, Math.ceil(totalLen / 800) + 1));
+  if (samples.length === 1 || probeCount === 1) {
+    probePoints.push({ lat: samples[0].lat, lng: samples[0].lng });
+  } else {
+    for (let k = 0; k < probeCount; k++) {
+      const idx = Math.min(
+        samples.length - 1,
+        Math.round((k * (samples.length - 1)) / (probeCount - 1)),
+      );
+      const s = samples[idx];
+      if (s) probePoints.push({ lat: s.lat, lng: s.lng });
+    }
   }
 
   const muniResults = await Promise.all(
@@ -150,7 +165,7 @@ export async function resolvePlateauDatasetsForRoute(
   );
   const uniqueMunis = new Map<string, ResolvedMunicipality>();
   for (const m of muniResults) {
-    if (m && !uniqueMunis.has(m.muniCode) && uniqueMunis.size < 3) {
+    if (m && !uniqueMunis.has(m.muniCode) && uniqueMunis.size < 4) {
       uniqueMunis.set(m.muniCode, m);
     }
   }

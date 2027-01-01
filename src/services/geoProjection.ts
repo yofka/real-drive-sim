@@ -221,6 +221,9 @@ export function sampleRouteAtS(samples: RouteSample[], s: number): RouteSample {
     yellowCenterLine: t < 0.5 ? a.yellowCenterLine : b.yellowCenterLine,
     hasSidewalk: t < 0.5 ? a.hasSidewalk : b.hasSidewalk,
     curvature: a.curvature + (b.curvature - a.curvature) * t,
+    oneway: t < 0.5 ? a.oneway : b.oneway,
+    turnLanes: t < 0.5 ? a.turnLanes : b.turnLanes,
+    roadName: t < 0.5 ? a.roadName : b.roadName,
   };
 }
 
@@ -338,6 +341,9 @@ export function resamplePolyline(
     category: RouteSample['category'];
     yellowCenterLine: boolean;
     hasSidewalk: boolean;
+    oneway?: boolean;
+    turnLanes?: string[];
+    roadName?: string;
   }>,
   origin: GeoPoint,
   stepMeters = 4,
@@ -361,6 +367,9 @@ export function resamplePolyline(
       category: p.category,
       yellowCenterLine: p.yellowCenterLine,
       hasSidewalk: p.hasSidewalk,
+      oneway: p.oneway,
+      turnLanes: p.turnLanes,
+      roadName: p.roadName,
       x,
       z,
     });
@@ -478,6 +487,9 @@ export function resamplePolyline(
       yellowCenterLine: p.yellowCenterLine,
       hasSidewalk: p.hasSidewalk,
       curvature: 0,
+      oneway: p.oneway,
+      turnLanes: p.turnLanes,
+      roadName: p.roadName,
     };
   });
 

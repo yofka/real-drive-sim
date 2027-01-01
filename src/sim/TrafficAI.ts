@@ -224,7 +224,10 @@ export class TrafficSimulation {
 
     if (trafficFactor > 0.05 && this.oncomingSpawnCooldown <= 0 && oncomingCount < maxOncoming) {
       const spawnS = Math.min(this.config.segmentEndS - 10, player.s + 135 + Math.random() * 95);
-      if (spawnS > player.s + 65) {
+      const spawnSmp = sampleRouteAtS(samples, spawnS);
+      const playerSmp = sampleRouteAtS(samples, player.s);
+      // NEVER spawn oncoming traffic on a oneway=yes carriageway (opposite flow is on its own separated road!)
+      if (spawnS > player.s + 65 && !spawnSmp.oneway && !playerSmp.oneway) {
         this.spawnOncomingCar(spawnS);
         this.oncomingSpawnCooldown = Math.max(3.5, 13 - trafficFactor * 8.5);
       }
@@ -242,8 +245,10 @@ export class TrafficSimulation {
     ) {
       const leadS = player.s + 42 + Math.random() * 55;
       const smp = sampleRouteAtS(samples, leadS);
-      if (smp.roadWidth >= 5.8) {
-        const lanesPerDir = Math.max(1, Math.floor(smp.lanes / 2));
+      if (smp.roadWidth >= 5.8 || smp.oneway) {
+        const lanesPerDir = smp.oneway
+          ? Math.max(1, Math.min(5, smp.lanes))
+          : Math.max(1, Math.floor(smp.lanes / 2));
         const laneIdx = leadCount % lanesPerDir;
         this.spawnLeadCar(leadS, laneIdx, lanesPerDir);
         this.leadSpawnCooldown = Math.max(4.5, 11 - trafficFactor * 5.5);
@@ -261,8 +266,10 @@ export class TrafficSimulation {
     ) {
       const rearS = Math.max(this.config.segmentStartS + 4, player.s - 28 - Math.random() * 28);
       const smp = sampleRouteAtS(samples, rearS);
-      if (smp.roadWidth >= 5.8) {
-        const lanesPerDir = Math.max(1, Math.floor(smp.lanes / 2));
+      if (smp.roadWidth >= 5.8 || smp.oneway) {
+        const lanesPerDir = smp.oneway
+          ? Math.max(1, Math.min(5, smp.lanes))
+          : Math.max(1, Math.floor(smp.lanes / 2));
         // On multi-lane roads, spawn one car in an adjacent lane to overtake cleanly in the side mirrors!
         const laneIdx = lanesPerDir >= 2 ? (rearCount % 2 === 0 ? 1 : 0) : 0;
         this.spawnRearCar(rearS, laneIdx, lanesPerDir);
@@ -279,9 +286,12 @@ export class TrafficSimulation {
       this.updateAgent(agent, clampedDt, simTimeSec, player, parkedVehicles, samples);
     }
 
-    // 5. Despawn agents far behind or beyond segment
+    // 5. Despawn agents far behind, beyond segment, or oncoming cars entering a oneway=yes section
     this.agents = this.agents.filter(
-      (a) => a.s >= player.s - activeBehind && a.s <= this.config.segmentEndS + 60,
+      (a) =>
+        a.s >= player.s - activeBehind &&
+        a.s <= this.config.segmentEndS + 60 &&
+        !(a.kind === 'oncoming_car' && sampleRouteAtS(samples, a.s).oneway),
     );
   }
 
@@ -440,6 +450,7 @@ export class TrafficSimulation {
 
   private spawnOncomingCar(s: number): void {
     const sample = sampleRouteAtS(this.route.samples, s);
+    if (sample.oneway) return;
     const halfRoad = sample.roadWidth / 2;
     const d = Math.max(1.05, halfRoad * 0.52);
     const world = frenetToWorld(this.route.samples, s, d);
@@ -469,7 +480,18 @@ export class TrafficSimulation {
     });
   }
 
-  private getSameDirLaneD(halfRoad: number, laneIdx: number, lanesPerDir: number): number {
+  private getSameDirLaneD(
+    halfRoad: number,
+    laneIdx: number,
+    lanesPerDir: number,
+    oneway = false,
+  ): number {
+    if (oneway) {
+      const totalLanes = Math.max(1, lanesPerDir);
+      const laneW = (halfRoad * 2) / totalLanes;
+      const clampedIdx = Math.max(0, Math.min(totalLanes - 1, laneIdx));
+      return -halfRoad + laneW * (clampedIdx + 0.5);
+    }
     if (lanesPerDir <= 1) return -Math.max(1.1, halfRoad * 0.5);
     const laneW = halfRoad / lanesPerDir;
     const clampedIdx = Math.max(0, Math.min(lanesPerDir - 1, laneIdx));
@@ -480,7 +502,7 @@ export class TrafficSimulation {
   private spawnLeadCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
     const sample = sampleRouteAtS(this.route.samples, s);
     const halfRoad = sample.roadWidth / 2;
-    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir);
+    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
     const world = frenetToWorld(this.route.samples, s, d);
     const targetSpeed = (sample.speedLimit * (0.82 + (laneIdx * 0.08))) / 3.6;
 
@@ -512,7 +534,7 @@ export class TrafficSimulation {
   private spawnRearCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
     const sample = sampleRouteAtS(this.route.samples, s);
     const halfRoad = sample.roadWidth / 2;
-    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir);
+    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
     const world = frenetToWorld(this.route.samples, s, d);
     // Cars in the adjacent lane travel slightly faster so you see them approaching in your side mirror!
     const speedFactor = lanesPerDir >= 2 && laneIdx > 0 ? 1.02 : 0.9;

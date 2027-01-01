@@ -6,6 +6,7 @@ import type {
   RouteData,
   RouteFeature,
   RouteSample,
+  SurroundingRoadWay,
 } from '../types/sim';
 import {
   localXZToGeo,
@@ -126,14 +127,40 @@ export function isBuildingClearOfRoad(
   return true;
 }
 
+function isFootprintClearOfSurroundingRoads(
+  bx: number,
+  bz: number,
+  width: number,
+  depth: number,
+  surroundingRoads?: SurroundingRoadWay[],
+): boolean {
+  if (!surroundingRoads || surroundingRoads.length === 0) return true;
+  const rBuild = Math.hypot(width * 0.5, depth * 0.5);
+  for (let wi = 0; wi < surroundingRoads.length; wi++) {
+    const way = surroundingRoads[wi];
+    const pts = way.points;
+    const minClear = way.roadWidth * 0.5 + (way.hasSidewalk ? 1.8 : 0.8) + rBuild + 0.5;
+    const minClearSq = minClear * minClear;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (pointToSegmentDistSq2D(bx, bz, a.x, a.z, b.x, b.z) < minClearSq) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * Populate realistic Japanese roadside buildings alongside route samples,
- * respecting clearance from the roadway and avoiding overlap with existing OSM buildings.
+ * respecting clearance from the roadway, surrounding real OSM roads, and existing OSM buildings.
  */
 export function generateJapaneseRoadsideBuildings(
   samples: RouteSample[],
   existing: BuildingFootprint[] = [],
   seed = 104729,
+  surroundingRoads?: SurroundingRoadWay[],
 ): BuildingFootprint[] {
   const rand = seededRandom(seed);
   // Filter any existing OSM buildings that might overlap the roadway (skip check for overhead skybridges minHeight >= 4.5m)
@@ -210,8 +237,11 @@ export function generateJapaneseRoadsideBuildings(
       const bz = sample.z + rz * side * offset;
       const rotation = -sample.heading;
 
-      // Guarantee zero intrusion into ANY part of the roadway or corners
-      if (!isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples)) {
+      // Guarantee zero intrusion into ANY part of the roadway, corners, or surrounding dual carriageways
+      if (
+        !isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples) ||
+        !isFootprintClearOfSurroundingRoads(bx, bz, width, depth, surroundingRoads)
+      ) {
         continue;
       }
 
@@ -270,7 +300,10 @@ export function generateJapaneseRoadsideBuildings(
         const bx = sample.x + rx * side * offset;
         const bz = sample.z + rz * side * offset;
 
-        if (!isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples)) {
+        if (
+          !isBuildingClearOfRoad(bx, bz, width, depth, rotation, samples) ||
+          !isFootprintClearOfSurroundingRoads(bx, bz, width, depth, surroundingRoads)
+        ) {
           continue;
         }
 

@@ -423,6 +423,50 @@ export class SceneryBuilder {
       });
     }
 
+    // Also carve corridor clearance for surrounding real OSM roads (opposite dual-carriageway & cross streets)
+    if (route.surroundingRoads && route.surroundingRoads.length > 0) {
+      for (const way of route.surroundingRoads) {
+        const pts = way.points;
+        const halfW = way.roadWidth * 0.5;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i];
+          const b = pts[i + 1];
+          if (
+            Math.max(a.x, b.x) < minX ||
+            Math.min(a.x, b.x) > maxX ||
+            Math.max(a.z, b.z) < minZ ||
+            Math.min(a.z, b.z) > maxZ
+          ) {
+            continue;
+          }
+          // Find nearest active sample index for relative DEM elevation reference
+          const mx = (a.x + b.x) * 0.5;
+          const mz = (a.z + b.z) * 0.5;
+          let nearestIdx = 0;
+          let bestDistSq = Infinity;
+          for (let si = 0; si < active.length; si += 2) {
+            const s = active[si];
+            const dSq = (s.x - mx) * (s.x - mx) + (s.z - mz) * (s.z - mz);
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              nearestIdx = si;
+            }
+          }
+          segments.push({
+            ax: a.x,
+            az: a.z,
+            ay: a.y,
+            bx: b.x,
+            bz: b.z,
+            by: b.y,
+            halfW,
+            hasSidewalk: way.hasSidewalk,
+            sampleIdx: nearestIdx,
+          });
+        }
+      }
+    }
+
     // Spatial hash bucket for O(1) fast nearest-segment lookup across 44k terrain vertices
     const bucketSize = 60;
     const spatialBuckets = new Map<string, RoadSegment2D[]>();

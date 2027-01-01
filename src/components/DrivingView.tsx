@@ -618,11 +618,13 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span>
                   {hud.plateauStatus.state === 'active'
-                    ? `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル${
-                        hud.plateauStatus.sanitizedBuildingCount > 0
-                          ? `・路上除去${hud.plateauStatus.sanitizedBuildingCount}棟`
-                          : ''
-                      })`
+                    ? hud.plateauStatus.usingOsmFallback
+                      ? `PLATEAU 詳細読込中 (OSM補完中・${hud.plateauStatus.activeBuildingTiles}タイル)`
+                      : `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル${
+                          hud.plateauStatus.sanitizedBuildingCount > 0
+                            ? `・路上除去${hud.plateauStatus.sanitizedBuildingCount}棟`
+                            : ''
+                        })`
                     : hud.plateauStatus.state === 'loading'
                       ? 'PLATEAU 3D読込中…'
                       : 'OSM高精細フォールバック'}

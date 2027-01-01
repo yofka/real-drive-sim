@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import type { RouteSample } from '../types/sim';
-import { rightFromHeading } from '../services/geoProjection';
+import type { RouteSample, SurroundingRoadWay } from '../types/sim';
+import { headingFromDelta, rightFromHeading } from '../services/geoProjection';
 
 export interface SceneIntegrityReport {
   timestampMs: number;
@@ -21,6 +21,7 @@ export interface SceneIntegrityReport {
 
 export interface SceneAuditInput {
   samples: RouteSample[];
+  surroundingRoads?: SurroundingRoadWay[];
   sampleTerrainHeight: (x: number, z: number) => number | null;
   buildingRoots: THREE.Object3D[];
   sanitizedPlateauBuildings?: number;
@@ -31,7 +32,7 @@ export interface SceneAuditInput {
 
 /**
  * Audit a 3D driving simulator scene for the three critical geometric defects:
- *   1) Terrain triangles protruding above the paved road or sidewalk surface
+ *   1) Terrain triangles protruding above the paved road or sidewalk surface (including surrounding carriageways)
  *   2) Buildings / mystery solids intruding into the 3D drivable carriageway envelope (0.15m..4.2m)
  *   3) Roadside buildings floating (> 1.8m) above the ground terrain beneath them
  *
@@ -40,6 +41,7 @@ export interface SceneAuditInput {
 export function runSceneIntegrityAudit(input: SceneAuditInput): SceneIntegrityReport {
   const {
     samples,
+    surroundingRoads,
     sampleTerrainHeight,
     buildingRoots,
     sanitizedPlateauBuildings = 0,
@@ -80,6 +82,37 @@ export function runSceneIntegrityAudit(input: SceneAuditInput): SceneIntegrityRe
       if (excess > 0) {
         terrainOcclusionCount++;
         if (excess > maxTerrainOcclusionMeters) maxTerrainOcclusionMeters = excess;
+      }
+    }
+  }
+
+  // Also check surrounding opposite carriageways & real cross streets inside focus radius
+  if (surroundingRoads && surroundingRoads.length > 0) {
+    for (const way of surroundingRoads) {
+      const pts = way.points;
+      const halfW = way.roadWidth * 0.5;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const mx = (a.x + b.x) * 0.5;
+        const mz = (a.z + b.z) * 0.5;
+        if (focusXZ) {
+          const dx = mx - focusXZ.x;
+          const dz = mz - focusXZ.z;
+          if (dx * dx + dz * dz > focusRSq) continue;
+        }
+        const my = (a.y + b.y) * 0.5;
+        const hdg = headingFromDelta(b.x - a.x, b.z - a.z);
+        const { rx, rz } = rightFromHeading(hdg);
+        for (const d of [0, -halfW * 0.85, halfW * 0.85]) {
+          const ty = sampleTerrainHeight(mx + rx * d, mz + rz * d);
+          if (ty === null) continue;
+          const excess = ty - (my - 0.04);
+          if (excess > 0) {
+            terrainOcclusionCount++;
+            if (excess > maxTerrainOcclusionMeters) maxTerrainOcclusionMeters = excess;
+          }
+        }
       }
     }
   }

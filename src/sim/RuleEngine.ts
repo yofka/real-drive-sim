@@ -271,6 +271,7 @@ export class RuleEngine {
         Math.abs(a.s - vehicle.s) < 26,
     );
     if (
+      !sample.oneway &&
       sample.yellowCenterLine &&
       vehicle.d > 0.35 &&
       !nearbyObstacle &&

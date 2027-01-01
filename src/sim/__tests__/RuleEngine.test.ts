@@ -144,4 +144,22 @@ describe('RuleEngine (Japanese Road Traffic Act)', () => {
     engine.step(0.1, 5.0, makeVehicle({ s: 260.5, d: -0.3, speed: 28 / 3.6 }), BASE_INPUT, [cyclist], false);
     expect(engine.incidents.some((i) => i.code === 'CLOSE_PASS_VULNERABLE')).toBe(true);
   });
+
+  it('does not trigger YELLOW_LINE_CROSS when driving in right-turn lane (d > 0) on a oneway=true carriageway', () => {
+    const onewayRoute = {
+      ...route,
+      samples: route.samples.map((s) => ({
+        ...s,
+        oneway: true,
+        lanes: 3,
+        roadWidth: 10.5,
+        yellowCenterLine: true, // even if mistakenly set, oneway=true must guard against false violation
+      })),
+    };
+    const engine = new RuleEngine(onewayRoute, BASE_CONFIG, VEHICLE_SPECS.compact);
+    engine.step(0.1, 1.0, makeVehicle({ s: 120, d: 3.2, speed: 8.0 }), BASE_INPUT, [], false);
+    engine.step(0.1, 2.0, makeVehicle({ s: 130, d: 3.5, speed: 8.0 }), BASE_INPUT, [], false);
+    expect(engine.incidents.some((i) => i.code === 'YELLOW_LINE_CROSS')).toBe(false);
+  });
 });
+

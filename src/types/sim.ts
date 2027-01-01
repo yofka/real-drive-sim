@@ -77,12 +77,18 @@ export interface RouteSample {
   heading: number; // radians, 0 = -Z (North), +PI/2 = +X (East)
   grade: number; // road slope dy/ds (+ uphill, - downhill; e.g. 0.06 = 6% uphill)
   roadWidth: number; // total paved carriageway width in meters
-  lanes: number; // total lanes (both directions)
+  lanes: number; // total lanes (same-direction lanes when oneway=true, both directions when oneway=false)
   speedLimit: number; // km/h
   category: RoadCategory;
   yellowCenterLine: boolean;
   hasSidewalk: boolean;
   curvature: number;
+  /** True when this segment lies on a real OSM oneway=yes carriageway (all lanes travel forward) */
+  oneway?: boolean;
+  /** Parsed OSM turn:lanes per drivable lane from left to right (e.g. ['through', 'through', 'right']) */
+  turnLanes?: string[];
+  /** OSM road name tag (e.g. '新横浜通り') */
+  roadName?: string;
 }
 
 export type FeatureKind =
@@ -218,6 +224,20 @@ export interface RouteChapter {
   estimatedMinutes: number;
 }
 
+export interface SurroundingRoadWay {
+  id: string;
+  name?: string;
+  category: RoadCategory;
+  roadWidth: number;
+  lanes: number;
+  oneway: boolean;
+  yellowCenterLine: boolean;
+  hasSidewalk: boolean;
+  /** True when this way is the parallel opposite carriageway of our oneway dual-carriageway */
+  isOppositeCarriageway?: boolean;
+  points: Array<{ x: number; y: number; z: number }>;
+}
+
 export interface RouteData {
   id: string;
   name: string;
@@ -232,6 +252,7 @@ export interface RouteData {
   samples: RouteSample[];
   features: RouteFeature[];
   buildings: BuildingFootprint[];
+  surroundingRoads?: SurroundingRoadWay[];
   osmStructures?: OsmStructure[];
   osmLandAreas?: OsmLandArea[];
   osmTrees?: OsmTree[];

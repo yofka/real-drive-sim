@@ -11,11 +11,15 @@ import type {
   RouteChapter,
   RouteData,
   RouteFeature,
+  RouteSample,
   SavedFavoriteRoute,
+  SurroundingRoadWay,
 } from '../types/sim';
 import {
   geoToLocalXZ,
+  headingFromDelta,
   headingToCompassDegrees,
+  normalizeAngle,
   resamplePolyline,
   sampleRouteAtS,
 } from './geoProjection';
@@ -24,7 +28,7 @@ import { enrichRouteWithRealElevation } from './elevationService';
 import { resolvePlateauDatasetsForRoute } from './plateauService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v8';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v9';
 
 export interface GeocodeResult {
   label: string;
@@ -121,25 +125,110 @@ interface OverpassElement {
   geometry?: Array<{ lat: number; lon: number }>;
 }
 
-function classifyRoadFromTags(tags?: Record<string, string>): {
+export interface ClassifiedRoadAttrs {
   roadWidth: number;
   lanes: number;
   speedLimit: number;
   category: RoadCategory;
   yellowCenterLine: boolean;
   hasSidewalk: boolean;
-} {
+  oneway: boolean;
+  turnLanes?: string[];
+  roadName?: string;
+}
+
+export interface ProjectedOsmWay {
+  id: number;
+  tags: Record<string, string>;
+  points: Array<{ x: number; z: number }>;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+function parseTurnLanesTag(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const parts = raw
+    .split('|')
+    .map((s) => s.trim().toLowerCase())
+    .map((s) => (s === '' || s === 'none' ? 'through' : s));
+  return parts.length > 0 ? parts : undefined;
+}
+
+export function classifyRoadFromTags(
+  tags?: Record<string, string>,
+  reverseWayDirection = false,
+): ClassifiedRoadAttrs {
   const hw = tags?.highway ?? 'unclassified';
   const parsedWidth = tags?.width ? parseFloat(tags.width) : NaN;
   const parsedTotal = tags?.lanes ? parseInt(tags.lanes, 10) : NaN;
   const parsedFwd = tags?.['lanes:forward'] ? parseInt(tags['lanes:forward'], 10) : NaN;
   const parsedBack = tags?.['lanes:backward'] ? parseInt(tags['lanes:backward'], 10) : NaN;
   const parsedSpeed = tags?.maxspeed ? parseInt(tags.maxspeed, 10) : NaN;
+  const onewayTag = (tags?.oneway ?? '').trim().toLowerCase();
+  const oneway =
+    onewayTag === 'yes' ||
+    onewayTag === '1' ||
+    onewayTag === 'true' ||
+    onewayTag === '-1' ||
+    tags?.junction === 'roundabout' ||
+    hw.endsWith('_link');
 
-  // Infer total carriageway lanes (even number 2 / 4 / 6 for symmetric left-right rendering)
+  const roadName = tags?.name?.trim() || undefined;
+
+  // Parse turn:lanes respecting travel direction
+  const rawTurnLanes = oneway
+    ? onewayTag === '-1'
+      ? tags?.['turn:lanes:backward'] ?? tags?.['turn:lanes']
+      : tags?.['turn:lanes'] ?? tags?.['turn:lanes:forward']
+    : reverseWayDirection
+      ? tags?.['turn:lanes:backward']
+      : tags?.['turn:lanes:forward'] ?? tags?.['turn:lanes'];
+  const turnLanes = parseTurnLanesTag(rawTurnLanes);
+
+  const isArterial =
+    hw === 'trunk' ||
+    hw === 'trunk_link' ||
+    hw === 'primary' ||
+    hw === 'primary_link' ||
+    hw === 'secondary' ||
+    hw === 'secondary_link';
+
+  if (oneway) {
+    // True one-way carriageway (e.g. split dual-carriageway Shin-Yokohama Dori):
+    // NEVER double lanes into a fake 2-way road! Keep true lane count & no yellow centerline.
+    const defaultOnewayLanes =
+      hw === 'trunk' ? 3 : hw === 'primary' || hw === 'secondary' ? 2 : hw.endsWith('_link') ? 1 : 2;
+    const inferredCount = Number.isFinite(parsedTotal) && parsedTotal > 0
+      ? parsedTotal
+      : Number.isFinite(parsedFwd) && parsedFwd > 0
+        ? parsedFwd
+        : turnLanes && turnLanes.length > 0
+          ? turnLanes.length
+          : defaultOnewayLanes;
+    const lanes = Math.max(1, Math.min(5, inferredCount));
+    const defaultW = Math.max(4.0, lanes * 3.35 + 0.5);
+    const roadWidth = Number.isFinite(parsedWidth)
+      ? Math.max(lanes * 2.85, Math.min(18.5, parsedWidth))
+      : defaultW;
+    return {
+      roadWidth,
+      lanes,
+      speedLimit: Number.isFinite(parsedSpeed) ? parsedSpeed : isArterial ? (lanes >= 3 ? 60 : 50) : 40,
+      category: isArterial ? 'arterial' : hw === 'tertiary' ? 'shopping' : 'residential',
+      yellowCenterLine: false,
+      hasSidewalk: isArterial || hw === 'tertiary',
+      oneway: true,
+      turnLanes,
+      roadName,
+    };
+  }
+
+  // Two-way road: symmetric even lane count (2 / 4 / 6)
   let rawLanes = NaN;
   if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
-    rawLanes = tags?.oneway === 'yes' ? parsedTotal * 2 : parsedTotal;
+    rawLanes = parsedTotal;
   } else if (Number.isFinite(parsedFwd) && parsedFwd > 0) {
     rawLanes = parsedFwd + (Number.isFinite(parsedBack) && parsedBack > 0 ? parsedBack : parsedFwd);
   }
@@ -149,8 +238,8 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
     return 2; // 片側1車線
   };
 
-  if (hw === 'trunk' || hw === 'primary' || hw === 'secondary') {
-    const inferredDefault = hw === 'trunk' ? 6 : 4; // 片側3車線 (trunk) / 片側2車線 (primary/secondary)
+  if (isArterial) {
+    const inferredDefault = hw === 'trunk' ? 6 : 4;
     const lanes = Number.isFinite(rawLanes) ? snapEvenLanes(Math.max(2, Math.min(6, rawLanes))) : inferredDefault;
     const minLaneWidth = lanes * 3.1 + 0.6;
     const roadWidth = Number.isFinite(parsedWidth)
@@ -167,6 +256,9 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
       category: 'arterial',
       yellowCenterLine: true,
       hasSidewalk: true,
+      oneway: false,
+      turnLanes,
+      roadName,
     };
   }
 
@@ -180,6 +272,9 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
       category: 'shopping',
       yellowCenterLine: true,
       hasSidewalk: true,
+      oneway: false,
+      turnLanes,
+      roadName,
     };
   }
 
@@ -190,7 +285,269 @@ function classifyRoadFromTags(tags?: Record<string, string>): {
     category: 'residential',
     yellowCenterLine: false,
     hasSidewalk: false,
+    oneway: false,
+    turnLanes,
+    roadName,
   };
+}
+
+function pointToSegmentDist2D(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  const t =
+    lenSq > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq)) : 0;
+  return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
+}
+
+/**
+ * Pure helper: project raw Overpass highway ways into local XZ polylines with AABBs.
+ */
+export function projectOsmWaysToLocal(
+  wayRefs: Array<{ id: number; tags?: Record<string, string>; geometry?: Array<{ lat: number; lon: number }> }>,
+  origin: GeoPoint,
+): ProjectedOsmWay[] {
+  const out: ProjectedOsmWay[] = [];
+  for (const w of wayRefs) {
+    if (!w.tags?.highway || !w.geometry || w.geometry.length < 2) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const points = w.geometry.map((g) => {
+      const p = geoToLocalXZ({ lat: g.lat, lng: g.lon }, origin);
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+      return p;
+    });
+    out.push({ id: w.id, tags: w.tags, points, minX, maxX, minZ, maxZ });
+  }
+  return out;
+}
+
+/**
+ * Pure helper: match a route point (px, pz) + heading against real OSM way segments using
+ * exact point-to-segment distance + heading alignment (strictly distinguishing parallel
+ * northbound vs southbound `oneway=yes` carriageways and avoiding short side-street mis-snapping).
+ */
+export function matchRoutePointToOsmWay(
+  px: number,
+  pz: number,
+  routeHeading: number,
+  projectedWays: readonly ProjectedOsmWay[],
+): { way: ProjectedOsmWay; reverseDirection: boolean } | null {
+  const maxDist = 22;
+  let bestWay: ProjectedOsmWay | null = null;
+  let bestReverse = false;
+  let bestScore = 28;
+
+  for (let wi = 0; wi < projectedWays.length; wi++) {
+    const w = projectedWays[wi];
+    if (
+      px < w.minX - maxDist ||
+      px > w.maxX + maxDist ||
+      pz < w.minZ - maxDist ||
+      pz > w.maxZ + maxDist
+    ) {
+      continue;
+    }
+
+    const onewayTag = (w.tags.oneway ?? '').trim().toLowerCase();
+    const isForwardOneway = onewayTag === 'yes' || onewayTag === '1' || onewayTag === 'true';
+    const isReverseOneway = onewayTag === '-1';
+
+    let wayBestDist = Infinity;
+    let wayBestAngle = Math.PI;
+    let wayBestSegHeading = 0;
+    const pts = w.points;
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const d = pointToSegmentDist2D(px, pz, a.x, a.z, b.x, b.z);
+      if (d < wayBestDist) {
+        wayBestDist = d;
+        wayBestSegHeading = headingFromDelta(b.x - a.x, b.z - a.z);
+        wayBestAngle = Math.abs(normalizeAngle(routeHeading - wayBestSegHeading));
+      }
+    }
+
+    if (wayBestDist > maxDist) continue;
+
+    let headingPenalty = 0;
+    let reverseDir = false;
+    if (isForwardOneway) {
+      // Must align with way direction; opposite parallel carriageway gets a +35m rejection penalty
+      headingPenalty = wayBestAngle <= Math.PI * 0.48 ? wayBestAngle * 4.5 : 35 + wayBestAngle * 5;
+      reverseDir = false;
+    } else if (isReverseOneway) {
+      const revAngle = Math.abs(normalizeAngle(routeHeading - (wayBestSegHeading + Math.PI)));
+      headingPenalty = revAngle <= Math.PI * 0.48 ? revAngle * 4.5 : 35 + revAngle * 5;
+      reverseDir = true;
+    } else {
+      const revAngle = Math.abs(normalizeAngle(routeHeading - (wayBestSegHeading + Math.PI)));
+      reverseDir = revAngle < wayBestAngle;
+      const effAngle = Math.min(wayBestAngle, revAngle);
+      headingPenalty = effAngle * 5.0;
+    }
+
+    const score = wayBestDist + headingPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestWay = w;
+      bestReverse = reverseDir;
+    }
+  }
+
+  return bestWay ? { way: bestWay, reverseDirection: bestReverse } : null;
+}
+
+/**
+ * Pure helper: extract surrounding real OSM road polylines (including parallel opposite
+ * carriageways of dual-carriageway arterials and real-angle intersecting cross streets),
+ * clipping out segments that coincide with the ego route ribbon to prevent Z-fighting.
+ */
+export function extractSurroundingRoadWays(
+  projectedWays: readonly ProjectedOsmWay[],
+  samples: readonly RouteSample[],
+  maxRadiusM = 115,
+): SurroundingRoadWay[] {
+  if (projectedWays.length === 0 || samples.length < 2) return [];
+
+  // Route bounding box for fast rejection
+  let rMinX = Infinity;
+  let rMaxX = -Infinity;
+  let rMinZ = Infinity;
+  let rMaxZ = -Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (s.x < rMinX) rMinX = s.x;
+    if (s.x > rMaxX) rMaxX = s.x;
+    if (s.z < rMinZ) rMinZ = s.z;
+    if (s.z > rMaxZ) rMaxZ = s.z;
+  }
+
+  const findNearest = (x: number, z: number) => {
+    let bestD = Infinity;
+    let bestSample = samples[0];
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const d = Math.hypot(s.x - x, s.z - z);
+      if (d < bestD) {
+        bestD = d;
+        bestSample = s;
+      }
+    }
+    return { dist: bestD, sample: bestSample };
+  };
+
+  const results: Array<{ minRouteDist: number; road: SurroundingRoadWay }> = [];
+
+  for (let wi = 0; wi < projectedWays.length; wi++) {
+    const w = projectedWays[wi];
+    if (
+      w.maxX < rMinX - maxRadiusM ||
+      w.minX > rMaxX + maxRadiusM ||
+      w.maxZ < rMinZ - maxRadiusM ||
+      w.minZ > rMaxZ + maxRadiusM
+    ) {
+      continue;
+    }
+
+    const attrs = classifyRoadFromTags(w.tags, false);
+    const onewayTag = (w.tags.oneway ?? '').trim().toLowerCase();
+    const isRevOneway = onewayTag === '-1';
+
+    let currentRun: Array<{ x: number; y: number; z: number }> = [];
+    let runMinDist = Infinity;
+    let oppositeVotes = 0;
+    let totalSegsInRun = 0;
+    let chunkIdx = 0;
+
+    const flushRun = () => {
+      if (currentRun.length >= 2) {
+        results.push({
+          minRouteDist: runMinDist,
+          road: {
+            id: `osm_road_${w.id}_${chunkIdx++}`,
+            name: attrs.roadName,
+            category: attrs.category,
+            roadWidth: attrs.roadWidth,
+            lanes: attrs.lanes,
+            oneway: attrs.oneway,
+            yellowCenterLine: attrs.yellowCenterLine,
+            hasSidewalk: attrs.hasSidewalk,
+            isOppositeCarriageway: attrs.oneway && oppositeVotes > 0 && oppositeVotes >= totalSegsInRun * 0.4,
+            points: currentRun,
+          },
+        });
+      }
+      currentRun = [];
+      runMinDist = Infinity;
+      oppositeVotes = 0;
+      totalSegsInRun = 0;
+    };
+
+    const pts = w.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const mx = (a.x + b.x) * 0.5;
+      const mz = (a.z + b.z) * 0.5;
+      const nearM = findNearest(mx, mz);
+
+      if (nearM.dist > maxRadiusM) {
+        flushRun();
+        continue;
+      }
+
+      const rawSegHdg = headingFromDelta(b.x - a.x, b.z - a.z);
+      const travelHdg = isRevOneway ? normalizeAngle(rawSegHdg + Math.PI) : rawSegHdg;
+      const angleDiff = Math.abs(normalizeAngle(travelHdg - nearM.sample.heading));
+      const parallelAngle = Math.min(angleDiff, Math.PI - angleDiff);
+      const isOppositeParallel =
+        attrs.oneway &&
+        Boolean(nearM.sample.oneway) &&
+        angleDiff > Math.PI * 0.68 &&
+        nearM.dist >= nearM.sample.roadWidth * 0.45 + 1.2 &&
+        nearM.dist <= 32;
+
+      // Clip out segments coincident with the ego route ribbon itself (prevents Z-fighting)
+      const isCoincidentEgo =
+        !isOppositeParallel &&
+        nearM.dist < nearM.sample.roadWidth * 0.55 + 1.1 &&
+        parallelAngle < 0.45;
+
+      if (isCoincidentEgo) {
+        flushRun();
+        continue;
+      }
+
+      const nearA = findNearest(a.x, a.z);
+      const nearB = findNearest(b.x, b.z);
+      if (currentRun.length === 0) {
+        currentRun.push({ x: a.x, y: nearA.sample.y ?? 0, z: a.z });
+      }
+      currentRun.push({ x: b.x, y: nearB.sample.y ?? 0, z: b.z });
+      if (nearM.dist < runMinDist) runMinDist = nearM.dist;
+      totalSegsInRun++;
+      if (isOppositeParallel) oppositeVotes++;
+    }
+    flushRun();
+  }
+
+  // Prioritize closest surrounding roads and cap to keep cache & geometry snappy
+  results.sort((a, b) => a.minRouteDist - b.minRouteDist);
+  return results.slice(0, 220).map((r) => r.road);
 }
 
 function makeRouteCacheKey(start: GeoPoint, end: GeoPoint): string {
@@ -291,7 +648,7 @@ export async function fetchRealOsmRoute(
       [out:json][timeout:16];
       (
         node["highway"~"traffic_signals|stop|crossing"](${bbox});
-        way["highway"~"primary|secondary|tertiary|residential|unclassified|trunk"](${bbox});
+        way["highway"~"primary|secondary|tertiary|residential|unclassified|trunk|trunk_link|primary_link|secondary_link"](${bbox});
         way["amenity"~"school|fuel|parking"](${bbox});
         way["building"](${bbox});
         way["building:part"](${bbox});
@@ -340,24 +697,25 @@ export async function fetchRealOsmRoute(
     }
   }
 
-  const wayRefs = overpassElements.filter((e) => e.type === 'way' && e.tags?.highway && e.center);
+  const wayRefs = overpassElements.filter((e) => e.type === 'way' && e.tags?.highway && e.geometry && e.geometry.length >= 2);
+  const projectedWays = projectOsmWaysToLocal(wayRefs, origin);
   const schoolCenters = overpassElements.filter((e) => e.tags?.amenity === 'school' && (e.center || (e.lat && e.lon)));
 
-  // Build raw waypoint attributes by matching nearest Overpass way
-  const rawPoints = coords.map(([lng, lat], idx) => {
-    let bestWay: OverpassElement | null = null;
-    let bestDist = 0.0012; // ~120m
-    for (const w of wayRefs) {
-      if (!w.center) continue;
-      const d = Math.hypot(w.center.lat - lat, w.center.lon - lng);
-      if (d < bestDist) {
-        bestDist = d;
-        bestWay = w;
-      }
-    }
+  // Project OSRM coords to local XZ once so we can compute exact local route heading per vertex
+  const localCoords = coords.map(([lng, lat]) => geoToLocalXZ({ lat, lng }, origin));
 
-    const attrs = bestWay
-      ? classifyRoadFromTags(bestWay.tags)
+  // Build raw waypoint attributes using exact segment-distance + heading alignment against real OSM ways
+  const rawPoints = coords.map(([lng, lat], idx) => {
+    const pCurr = localCoords[idx];
+    const pPrev = localCoords[Math.max(0, idx - 1)];
+    const pNext = localCoords[Math.min(localCoords.length - 1, idx + 1)];
+    const dx = pNext.x - pPrev.x;
+    const dz = pNext.z - pPrev.z;
+    const routeHeading = Math.hypot(dx, dz) > 1e-4 ? headingFromDelta(dx, dz) : 0;
+
+    const matched = matchRoutePointToOsmWay(pCurr.x, pCurr.z, routeHeading, projectedWays);
+    const attrs: ClassifiedRoadAttrs = matched
+      ? classifyRoadFromTags(matched.way.tags, matched.reverseDirection)
       : {
           roadWidth: idx < 4 || idx > coords.length - 5 ? 5.2 : 7.4,
           lanes: 2,
@@ -365,6 +723,7 @@ export async function fetchRealOsmRoute(
           category: (idx < 4 || idx > coords.length - 5 ? 'residential' : 'shopping') as RoadCategory,
           yellowCenterLine: idx >= 4 && idx <= coords.length - 5,
           hasSidewalk: idx >= 4 && idx <= coords.length - 5,
+          oneway: false,
         };
 
     // Detect school zone proximity
@@ -379,6 +738,19 @@ export async function fetchRealOsmRoute(
 
     return { lat, lng, ...attrs };
   });
+
+  // Smooth isolated 1-point lane/oneway glitches at cross-street junctions
+  for (let i = 1; i < rawPoints.length - 1; i++) {
+    const prev = rawPoints[i - 1];
+    const curr = rawPoints[i];
+    const next = rawPoints[i + 1];
+    if (prev.oneway === next.oneway && prev.lanes === next.lanes && (curr.oneway !== prev.oneway || curr.lanes !== prev.lanes)) {
+      curr.oneway = prev.oneway;
+      curr.lanes = prev.lanes;
+      curr.roadWidth = (prev.roadWidth + next.roadWidth) * 0.5;
+      curr.yellowCenterLine = prev.yellowCenterLine;
+    }
+  }
 
   const samples = resamplePolyline(rawPoints, origin, 4);
   const [elevResult, plateauDatasets] = await Promise.all([
@@ -835,7 +1207,13 @@ export async function fetchRealOsmRoute(
     }
   }
 
-  const buildings = generateJapaneseRoadsideBuildings(samples, osmBuildings, Math.round(totalLen));
+  const surroundingRoads = extractSurroundingRoadWays(projectedWays, samples, 115);
+  const buildings = generateJapaneseRoadsideBuildings(
+    samples,
+    osmBuildings,
+    Math.round(totalLen),
+    surroundingRoads,
+  );
 
   // 5. Split long routes into ~5-minute practice chapters
   const estMinutes = Math.max(2, Math.round(route0.duration / 60));
@@ -876,6 +1254,7 @@ export async function fetchRealOsmRoute(
     samples,
     features,
     buildings,
+    surroundingRoads,
     osmStructures,
     osmLandAreas,
     osmTrees,

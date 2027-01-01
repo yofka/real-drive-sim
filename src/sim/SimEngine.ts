@@ -467,8 +467,8 @@ export class SimEngine {
       { zoom: this.cockpitZoom, glanceLeft: this.mirrorGlanceLeft, peekSignal: this.peekSignal },
     );
 
-    // Stream & refine PLATEAU 3D Tiles around current camera viewpoint
-    this.plateauManager.update();
+    // Stream & refine PLATEAU 3D Tiles around current camera/vehicle viewpoint
+    this.plateauManager.update({ x: this.physics.state.x, z: this.physics.state.z });
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
     if (this.callbacks.onNaviDock || this.callbacks.onWheelAnchor) {
@@ -564,6 +564,7 @@ export class SimEngine {
   public runSceneAuditNow(): SceneIntegrityReport {
     const report = runSceneIntegrityAudit({
       samples: this.route.samples,
+      surroundingRoads: this.route.surroundingRoads,
       sampleTerrainHeight: (x, z) => this.sceneryBuilder.sampleTerrainHeightAt(x, z),
       buildingRoots: [
         this.sceneryBuilder.getOsmBuildingsGroup(),
