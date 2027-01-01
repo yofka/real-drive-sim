@@ -3,16 +3,163 @@ import type {
   RouteFeature,
   RouteSample,
   SimulationConfig,
+  SurroundingRoadWay,
   TrafficAgent,
   VehicleState,
 } from '../types/sim';
 import {
+  forwardFromHeading,
   frenetToWorld,
   normalizeAngle,
+  rightFromHeading,
   sampleRouteAtS,
 } from '../services/geoProjection';
 
 export type SignalColor = 'green' | 'yellow' | 'red';
+
+export interface OppositeCarriagewayInfo {
+  /** Lateral offset (+right of ego centerline, meters) to the center of the separated opposite carriageway */
+  centerD: number;
+  roadWidth: number;
+  lanes: number;
+}
+
+/**
+ * Pure helper: find the physically separated parallel opposite carriageway
+ * (`SurroundingRoadWay` with `isOppositeCarriageway === true`) at route station `s`.
+ * Returns null if no separated opposite carriageway runs alongside `s`.
+ */
+export function findOppositeCarriagewayAtS(
+  samples: RouteSample[],
+  surroundingRoads: SurroundingRoadWay[] | undefined,
+  s: number,
+): OppositeCarriagewayInfo | null {
+  if (!surroundingRoads || surroundingRoads.length === 0 || samples.length === 0) {
+    return null;
+  }
+  const smp = sampleRouteAtS(samples, s);
+  const fwd = forwardFromHeading(smp.heading);
+  const right = rightFromHeading(smp.heading);
+  const minRight = smp.roadWidth * 0.5 + 1.5;
+
+  let best: OppositeCarriagewayInfo | null = null;
+  let bestFErr = Infinity;
+  let bestCenterD = Infinity;
+
+  for (let rIdx = 0; rIdx < surroundingRoads.length; rIdx++) {
+    const road = surroundingRoads[rIdx];
+    if (!road.isOppositeCarriageway || road.points.length < 2) continue;
+
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const a = road.points[i];
+      const b = road.points[i + 1];
+      const fA = (a.x - smp.x) * fwd.fx + (a.z - smp.z) * fwd.fz;
+      const rA = (a.x - smp.x) * right.rx + (a.z - smp.z) * right.rz;
+      const fB = (b.x - smp.x) * fwd.fx + (b.z - smp.z) * fwd.fz;
+      const rB = (b.x - smp.x) * right.rx + (b.z - smp.z) * right.rz;
+
+      let fErr: number;
+      let centerD: number;
+      if ((fA <= 0 && fB >= 0) || (fB <= 0 && fA >= 0)) {
+        const span = fB - fA;
+        const t = Math.abs(span) > 1e-4 ? -fA / span : 0.5;
+        centerD = rA + (rB - rA) * t;
+        fErr = 0;
+      } else {
+        const absA = Math.abs(fA);
+        const absB = Math.abs(fB);
+        fErr = Math.min(absA, absB);
+        if (fErr > 10) continue;
+        centerD = absA <= absB ? rA : rB;
+      }
+
+      if (centerD <= minRight || centerD > 36) continue;
+      if (fErr < bestFErr - 0.5 || (Math.abs(fErr - bestFErr) <= 0.5 && centerD < bestCenterD)) {
+        bestFErr = fErr;
+        bestCenterD = centerD;
+        best = {
+          centerD,
+          roadWidth: Math.max(3.2, road.roadWidth),
+          lanes: Math.max(1, Math.min(5, road.lanes || 2)),
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Pure helper: compute lateral Frenet `d` for a same-direction vehicle lane.
+ * - On `oneway=true`: all `lanes` span `[-halfRoad, +halfRoad]`.
+ * - On `oneway=false`: same-direction lanes span `[-halfRoad, 0]`.
+ */
+export function computeSameDirLaneD(
+  halfRoad: number,
+  laneIdx: number,
+  lanesPerDir: number,
+  oneway = false,
+): number {
+  if (oneway) {
+    const totalLanes = Math.max(1, lanesPerDir);
+    const laneW = (halfRoad * 2) / totalLanes;
+    const clampedIdx = Math.max(0, Math.min(totalLanes - 1, laneIdx));
+    return -halfRoad + laneW * (clampedIdx + 0.5);
+  }
+  if (lanesPerDir <= 1) return -Math.max(1.1, halfRoad * 0.5);
+  const laneW = halfRoad / lanesPerDir;
+  const clampedIdx = Math.max(0, Math.min(lanesPerDir - 1, laneIdx));
+  // laneIdx 0 = leftmost lane, laneIdx (lanesPerDir - 1) = rightmost lane nearest center
+  return -halfRoad + laneW * (clampedIdx + 0.5);
+}
+
+/**
+ * Pure helper: compute lateral Frenet `d` for an oncoming vehicle.
+ * - When a physically separated opposite carriageway (`opp`) exists across a median:
+ *   places the vehicle strictly inside the opposite carriageway's lanes (never on ego lanes!).
+ * - When `sample.oneway` is true with NO separated opposite carriageway: returns `null`.
+ * - When undivided 2-way (`oneway=false`): places the vehicle squarely in the center of one
+ *   of the oncoming lanes on `(0, +halfRoad]` (supports 2, 4, and 6-lane roads).
+ */
+export function computeOncomingLaneD(
+  sample: RouteSample,
+  opp: OppositeCarriagewayInfo | null,
+  laneIdx = 0,
+): number | null {
+  if (opp) {
+    const oppHalf = opp.roadWidth * 0.5;
+    const oppLanes = Math.max(1, opp.lanes);
+    const oppLaneW = opp.roadWidth / oppLanes;
+    const clampedIdx = Math.max(0, Math.min(oppLanes - 1, laneIdx));
+    // In Japan, oncoming vehicles travel in -s and keep to their left (= our far right edge)
+    return opp.centerD + oppHalf - oppLaneW * (clampedIdx + 0.5);
+  }
+  if (sample.oneway) return null;
+
+  const halfRoad = sample.roadWidth * 0.5;
+  const oppLanes = Math.max(1, Math.floor(sample.lanes / 2));
+  if (oppLanes <= 1) {
+    return Math.max(1.05, halfRoad * 0.52);
+  }
+  const laneW = halfRoad / oppLanes;
+  const clampedIdx = Math.max(0, Math.min(oppLanes - 1, laneIdx));
+  return halfRoad - laneW * (clampedIdx + 0.5);
+}
+
+/**
+ * Pure helper: tuck parked cars/trucks cleanly against the outer curb regardless of lane count.
+ */
+export function computeParkedVehicleD(
+  halfRoad: number,
+  vehicleWidth: number,
+  side: -1 | 1,
+): number {
+  const curbTucked = Math.max(0.95, halfRoad - vehicleWidth * 0.5 - 0.22);
+  const legacyNarrow = halfRoad * 0.52 + vehicleWidth * 0.5;
+  // On wide multi-lane roads (halfRoad > 3.6m), always tuck against outer curb instead of middle lane
+  const offset = halfRoad > 3.6 ? curbTucked : Math.min(curbTucked, legacyNarrow);
+  return side < 0 ? -offset : offset;
+}
 
 export function getSignalColorAtTime(featureIndex: number, simTimeSec: number): SignalColor {
   const cycle = 44; // 22s green, 3.5s yellow, 18.5s red
@@ -114,9 +261,10 @@ export class TrafficSimulation {
 
       if (r < parkedChance && trafficFactor > 0.05) {
         const isTruck = sample.category === 'shopping' ? r < parkedChance * 0.55 : r < parkedChance * 0.35;
-        // ~30% of parked vehicles on wider roads sit on the opposite (right) side so oncoming cars dodge them!
+        // On oneway=true (dual-carriageway) roads, NEVER park backwards along the central median (side=+1)!
+        // On undivided 2-way roads, ~30% of parked vehicles sit on the opposite (right) curb so oncoming cars dodge them.
         const side: -1 | 1 =
-          sample.roadWidth >= 6.2 && hashSeed(slotIdx * 67 + 23) < 0.32 ? 1 : -1;
+          !sample.oneway && sample.roadWidth >= 6.2 && hashSeed(slotIdx * 67 + 23) < 0.32 ? 1 : -1;
         this.slots.push({
           id: `slot_parked_${slotIdx}`,
           s,
@@ -152,9 +300,15 @@ export class TrafficSimulation {
           });
         }
       } else if (pedFactor > 0.12 && hashSeed(slotIdx * 131) < 0.4 + pedFactor * 0.45) {
-        // Standalone cyclist or shoulder pedestrian/student (left or opposite right side)
+        // Standalone cyclist or shoulder pedestrian/student
         const isCyclist = hashSeed(slotIdx * 41) < 0.52;
-        const side: -1 | 1 = hashSeed(slotIdx * 59 + 5) < 0.35 ? 1 : -1;
+        const hasSeparatedOpp = sample.oneway
+          ? findOppositeCarriagewayAtS(this.route.samples, this.route.surroundingRoads, s) !== null
+          : false;
+        // On oneway=true: mid-block pedestrians stay on left sidewalk (-1); oncoming cyclists (+1)
+        // ONLY spawn when a physically separated opposite carriageway exists across the median!
+        const allowOppositeSide = sample.oneway ? isCyclist && hasSeparatedOpp : true;
+        const side: -1 | 1 = allowOppositeSide && hashSeed(slotIdx * 59 + 5) < 0.35 ? 1 : -1;
         this.slots.push({
           id: `slot_vuln_${slotIdx}`,
           s,
@@ -226,10 +380,21 @@ export class TrafficSimulation {
       const spawnS = Math.min(this.config.segmentEndS - 10, player.s + 135 + Math.random() * 95);
       const spawnSmp = sampleRouteAtS(samples, spawnS);
       const playerSmp = sampleRouteAtS(samples, player.s);
-      // NEVER spawn oncoming traffic on a oneway=yes carriageway (opposite flow is on its own separated road!)
-      if (spawnS > player.s + 65 && !spawnSmp.oneway && !playerSmp.oneway) {
-        this.spawnOncomingCar(spawnS);
-        this.oncomingSpawnCooldown = Math.max(3.5, 13 - trafficFactor * 8.5);
+      if (spawnS > player.s + 65) {
+        if (spawnSmp.oneway) {
+          // On oneway=true dual carriageways, spawn oncoming traffic ONLY on the separated opposite road!
+          const opp = findOppositeCarriagewayAtS(samples, this.route.surroundingRoads, spawnS);
+          if (opp) {
+            const laneIdx = oncomingCount % opp.lanes;
+            this.spawnOncomingCar(spawnS, laneIdx, opp);
+            this.oncomingSpawnCooldown = Math.max(3.2, 12 - trafficFactor * 8.0);
+          }
+        } else if (!playerSmp.oneway) {
+          const oppLanes = Math.max(1, Math.floor(spawnSmp.lanes / 2));
+          const laneIdx = oncomingCount % oppLanes;
+          this.spawnOncomingCar(spawnS, laneIdx, null);
+          this.oncomingSpawnCooldown = Math.max(3.5, 13 - trafficFactor * 8.5);
+        }
       }
     }
 
@@ -286,13 +451,22 @@ export class TrafficSimulation {
       this.updateAgent(agent, clampedDt, simTimeSec, player, parkedVehicles, samples);
     }
 
-    // 5. Despawn agents far behind, beyond segment, or oncoming cars entering a oneway=yes section
-    this.agents = this.agents.filter(
-      (a) =>
-        a.s >= player.s - activeBehind &&
-        a.s <= this.config.segmentEndS + 60 &&
-        !(a.kind === 'oncoming_car' && sampleRouteAtS(samples, a.s).oneway),
-    );
+    // 5. Despawn agents far behind, beyond segment, or non-separated oncoming traffic entering a oneway=yes section
+    this.agents = this.agents.filter((a) => {
+      if (a.s < player.s - activeBehind || a.s > this.config.segmentEndS + 60) return false;
+      if (a.onSeparatedOpposite && a.resolved) return false;
+      const smp = sampleRouteAtS(samples, a.s);
+      if (a.kind === 'oncoming_car' && !a.onSeparatedOpposite && smp.oneway) return false;
+      if (
+        a.kind === 'cyclist' &&
+        (a.crossDirection ?? 1) < 0 &&
+        !a.onSeparatedOpposite &&
+        smp.oneway
+      ) {
+        return false;
+      }
+      return true;
+    });
   }
 
   private spawnFromSlot(slot: SpawnSlot): void {
@@ -302,19 +476,19 @@ export class TrafficSimulation {
     const side = slot.side ?? -1;
 
     if (slot.kind === 'parked_truck' || slot.kind === 'parked_car') {
+      // Never spawn backwards parked vehicles on the median/right side of a oneway=true carriageway
+      const effectiveSide: -1 | 1 = sample.oneway ? -1 : side;
       const isTruck = slot.kind === 'parked_truck';
       const width = isTruck ? 1.82 : 1.62;
       const length = isTruck ? 5.0 : 4.15;
-      // Tuck firmly left of left-lane midpoint (or right of right-lane midpoint for opposite side)
-      const edgeOffset = halfRoad * 0.52 + width / 2;
-      const d = side < 0 ? -edgeOffset : edgeOffset;
+      const d = computeParkedVehicleD(halfRoad, width, effectiveSide);
       const world = frenetToWorld(this.route.samples, slot.s, d);
       this.agents.push({
         id: slot.id,
         kind: slot.kind,
         x: world.x,
         z: world.z,
-        heading: side < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
+        heading: effectiveSide < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
         s: slot.s,
         d,
         speed: 0,
@@ -366,14 +540,35 @@ export class TrafficSimulation {
         return;
       }
 
-      const d = side < 0 ? -halfRoad + 0.62 : halfRoad - 0.62;
+      // On oneway=true carriageways, an oncoming (side=+1) cyclist MUST ride on the outer curb of
+      // the separated opposite carriageway across the median—never wrong-way along our median!
+      let effectiveSide: -1 | 1 = side;
+      let onSeparatedOpposite = false;
+      let d: number;
+      if (sample.oneway && side > 0) {
+        const opp = findOppositeCarriagewayAtS(
+          this.route.samples,
+          this.route.surroundingRoads,
+          slot.s,
+        );
+        if (opp) {
+          onSeparatedOpposite = true;
+          d = opp.centerD + opp.roadWidth * 0.5 - 0.62;
+        } else {
+          effectiveSide = -1;
+          d = -halfRoad + 0.62;
+        }
+      } else {
+        d = effectiveSide < 0 ? -halfRoad + 0.62 : halfRoad - 0.62;
+      }
+
       const world = frenetToWorld(this.route.samples, slot.s, d);
       this.agents.push({
         id: slot.id,
         kind: 'cyclist',
         x: world.x,
         z: world.z,
-        heading: side < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
+        heading: effectiveSide < 0 ? world.heading : normalizeAngle(world.heading + Math.PI),
         s: slot.s,
         d,
         speed: 4.1, // ~15 km/h
@@ -383,7 +578,8 @@ export class TrafficSimulation {
         height: 1.62,
         color: JACKET_COLORS[Math.floor(hashSeed(slot.s * 3) * JACKET_COLORS.length)],
         state: 'cruising',
-        crossDirection: side < 0 ? 1 : -1,
+        crossDirection: effectiveSide < 0 ? 1 : -1,
+        onSeparatedOpposite,
         hazardLights: false,
         brakeLights: false,
         blinker: 'none',
@@ -397,12 +593,14 @@ export class TrafficSimulation {
     // Pedestrian / student with randomized realistic crossing & dart-out psychology (from left OR opposite right!)
     const isCrosswalk = Boolean(slot.featureId);
     const isDartOut = Boolean(slot.dartOut);
-    const crossDir: 1 | -1 = side > 0 ? -1 : 1;
+    // Keep non-crosswalk pedestrians off the central median on oneway=true carriageways
+    const effectiveSide: -1 | 1 = sample.oneway && !isCrosswalk ? -1 : side;
+    const crossDir: 1 | -1 = effectiveSide > 0 ? -1 : 1;
     const startD = isCrosswalk
-      ? side * (halfRoad + 0.55)
+      ? effectiveSide * (halfRoad + 0.55)
       : isDartOut
-        ? side * (halfRoad - 0.35)
-        : side * (halfRoad + 0.45);
+        ? effectiveSide * (halfRoad - 0.35)
+        : effectiveSide * (halfRoad + 0.45);
     const world = frenetToWorld(this.route.samples, slot.s, startD);
 
     const roll = Math.random();
@@ -448,13 +646,16 @@ export class TrafficSimulation {
     });
   }
 
-  private spawnOncomingCar(s: number): void {
+  private spawnOncomingCar(
+    s: number,
+    laneIdx = 0,
+    separatedOpp: OppositeCarriagewayInfo | null = null,
+  ): void {
     const sample = sampleRouteAtS(this.route.samples, s);
-    if (sample.oneway) return;
-    const halfRoad = sample.roadWidth / 2;
-    const d = Math.max(1.05, halfRoad * 0.52);
+    const d = computeOncomingLaneD(sample, separatedOpp, laneIdx);
+    if (d === null) return;
     const world = frenetToWorld(this.route.samples, s, d);
-    const targetSpeed = Math.min(sample.speedLimit, 42) / 3.6;
+    const targetSpeed = Math.min(sample.speedLimit, separatedOpp ? 50 : 42) / 3.6;
 
     this.agents.push({
       id: `oncoming_${this.nextDynamicId++}`,
@@ -464,6 +665,9 @@ export class TrafficSimulation {
       heading: normalizeAngle(world.heading + Math.PI),
       s,
       d,
+      homeD: d,
+      laneIndex: laneIdx,
+      onSeparatedOpposite: Boolean(separatedOpp),
       speed: targetSpeed,
       targetSpeed,
       width: 1.72,
@@ -480,31 +684,12 @@ export class TrafficSimulation {
     });
   }
 
-  private getSameDirLaneD(
-    halfRoad: number,
-    laneIdx: number,
-    lanesPerDir: number,
-    oneway = false,
-  ): number {
-    if (oneway) {
-      const totalLanes = Math.max(1, lanesPerDir);
-      const laneW = (halfRoad * 2) / totalLanes;
-      const clampedIdx = Math.max(0, Math.min(totalLanes - 1, laneIdx));
-      return -halfRoad + laneW * (clampedIdx + 0.5);
-    }
-    if (lanesPerDir <= 1) return -Math.max(1.1, halfRoad * 0.5);
-    const laneW = halfRoad / lanesPerDir;
-    const clampedIdx = Math.max(0, Math.min(lanesPerDir - 1, laneIdx));
-    // laneIdx 0 = leftmost lane, laneIdx (lanesPerDir - 1) = rightmost lane nearest center
-    return -halfRoad + laneW * (clampedIdx + 0.5);
-  }
-
   private spawnLeadCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
     const sample = sampleRouteAtS(this.route.samples, s);
     const halfRoad = sample.roadWidth / 2;
-    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
+    const d = computeSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
     const world = frenetToWorld(this.route.samples, s, d);
-    const targetSpeed = (sample.speedLimit * (0.82 + (laneIdx * 0.08))) / 3.6;
+    const targetSpeed = (sample.speedLimit * (0.82 + laneIdx * 0.08)) / 3.6;
 
     this.agents.push({
       id: `lead_${this.nextDynamicId++}`,
@@ -515,6 +700,7 @@ export class TrafficSimulation {
       s,
       d,
       homeD: d,
+      laneIndex: laneIdx,
       speed: targetSpeed,
       targetSpeed,
       width: 1.7,
@@ -534,7 +720,7 @@ export class TrafficSimulation {
   private spawnRearCar(s: number, laneIdx = 0, lanesPerDir = 1): void {
     const sample = sampleRouteAtS(this.route.samples, s);
     const halfRoad = sample.roadWidth / 2;
-    const d = this.getSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
+    const d = computeSameDirLaneD(halfRoad, laneIdx, lanesPerDir, Boolean(sample.oneway));
     const world = frenetToWorld(this.route.samples, s, d);
     // Cars in the adjacent lane travel slightly faster so you see them approaching in your side mirror!
     const speedFactor = lanesPerDir >= 2 && laneIdx > 0 ? 1.02 : 0.9;
@@ -549,6 +735,7 @@ export class TrafficSimulation {
       s,
       d,
       homeD: d,
+      laneIndex: laneIdx,
       speed: Math.min(targetSpeed, 12),
       targetSpeed,
       width: 1.7,
@@ -619,6 +806,22 @@ export class TrafficSimulation {
         agent.z = w.z;
         agent.heading = w.heading;
       } else {
+        if (agent.onSeparatedOpposite) {
+          const opp = findOppositeCarriagewayAtS(samples, this.route.surroundingRoads, agent.s);
+          if (!opp) {
+            agent.resolved = true;
+            return;
+          }
+          const baseD = opp.centerD + opp.roadWidth * 0.5 - 0.62;
+          agent.state = 'cruising';
+          agent.d += (baseD - agent.d) * Math.min(1, dt * 3.0);
+          agent.s = Math.max(0, agent.s - agent.speed * dt);
+          const w = frenetToWorld(samples, agent.s, agent.d);
+          agent.x = w.x;
+          agent.z = w.z;
+          agent.heading = normalizeAngle(w.heading + Math.PI);
+          return;
+        }
         const blockingParked = parkedVehicles.find(
           (p) => p.d > 0 && agent.s - p.s > -4.5 && agent.s - p.s < 18,
         );
@@ -778,6 +981,59 @@ export class TrafficSimulation {
     }
 
     if (agent.kind === 'oncoming_car') {
+      // Separated dual-carriageway oncoming car: stays strictly in its lane across the central median
+      if (agent.onSeparatedOpposite) {
+        const opp = findOppositeCarriagewayAtS(samples, this.route.surroundingRoads, agent.s);
+        if (!opp) {
+          agent.resolved = true;
+          return;
+        }
+        const laneD = computeOncomingLaneD(sample, opp, agent.laneIndex ?? 0);
+        if (laneD === null) {
+          agent.resolved = true;
+          return;
+        }
+        let desiredSpeed = agent.targetSpeed;
+        let desiredD = laneD;
+
+        // Yield gently only to slower vehicles/cyclists ahead in the same separated opposite carriageway
+        const oppAhead = this.agents.find((o) => {
+          if (o.id === agent.id || !o.onSeparatedOpposite) return false;
+          const aheadDist = agent.s - o.s;
+          return aheadDist > -3 && aheadDist < 22 && Math.abs(o.d - agent.d) < 1.8;
+        });
+        if (oppAhead) {
+          const dist = agent.s - oppAhead.s;
+          if (oppAhead.kind === 'cyclist') {
+            desiredD = Math.max(
+              opp.centerD - opp.roadWidth * 0.5 + agent.width * 0.5 + 0.25,
+              oppAhead.d - oppAhead.width * 0.5 - agent.width * 0.5 - 0.6,
+            );
+            desiredSpeed = Math.min(desiredSpeed, 6.5);
+          } else {
+            desiredSpeed = dist < 11 ? 0 : Math.min(desiredSpeed, oppAhead.speed * 0.9);
+          }
+          agent.state = 'yielding';
+        } else {
+          agent.state = 'cruising';
+        }
+
+        const accel = desiredSpeed < agent.speed ? 7.0 : 2.5;
+        agent.brakeLights = desiredSpeed < agent.speed - 0.6 || desiredSpeed === 0;
+        if (Math.abs(desiredSpeed - agent.speed) <= accel * dt) {
+          agent.speed = desiredSpeed;
+        } else {
+          agent.speed += Math.sign(desiredSpeed - agent.speed) * accel * dt;
+        }
+        agent.d += (desiredD - agent.d) * Math.min(1, dt * 3.0);
+        agent.s -= agent.speed * dt;
+        const w = frenetToWorld(samples, Math.max(0, agent.s), agent.d);
+        agent.x = w.x;
+        agent.z = w.z;
+        agent.heading = normalizeAngle(w.heading + Math.PI);
+        return;
+      }
+
       const ds = agent.s - player.s;
       const isNarrow = sample.roadWidth < 5.7;
       const playerPulledLeft = player.d < -halfRoad + 1.4;
@@ -789,26 +1045,29 @@ export class TrafficSimulation {
           p.s < agent.s + 6 &&
           Math.abs(p.s - player.s) < 34,
       );
-      const playerOutTowardCenter = player.d > -halfRoad * 0.44;
+      const oppLanes = Math.max(1, Math.floor(sample.lanes / 2));
+      const playerOutTowardCenter =
+        oppLanes <= 1 ? player.d > -halfRoad * 0.44 : player.d > -0.35;
 
       // Oncoming car ALSO detects & swerves around parked cars or cyclists on its own (right) side!
       const oncomingObstacle = this.agents.find((o) => {
-        if (o.id === agent.id || o.d <= 0) return false;
+        if (o.id === agent.id || o.d <= 0 || o.onSeparatedOpposite) return false;
         if (o.kind !== 'parked_car' && o.kind !== 'parked_truck' && o.kind !== 'cyclist') return false;
         const aheadForOncoming = agent.s - o.s;
-        return aheadForOncoming > -3.5 && aheadForOncoming < 26;
+        return aheadForOncoming > -3.5 && aheadForOncoming < 26 && Math.abs(o.d - agent.d) < 2.3;
       });
 
       let desiredSpeed = agent.targetSpeed;
-      let desiredD = Math.max(1.0, halfRoad * 0.52);
+      let desiredD =
+        computeOncomingLaneD(sample, null, agent.laneIndex ?? 0) ?? Math.max(1.0, halfRoad * 0.52);
 
       if (oncomingObstacle) {
         const clearD = oncomingObstacle.d - oncomingObstacle.width / 2 - agent.width / 2 - 0.55;
-        desiredD = Math.max(-0.25, Math.min(desiredD, clearD));
+        desiredD = Math.max(oppLanes >= 2 ? 0.9 : -0.25, Math.min(desiredD, clearD));
         desiredSpeed = Math.min(desiredSpeed, 4.4);
         agent.state = 'yielding';
         // If player is right alongside while oncoming wants to swing wide, oncoming slows/stops cooperatively
-        if (ds > -4 && ds < 22 && player.d > -halfRoad * 0.65) {
+        if (ds > -4 && ds < 22 && player.d > -halfRoad * 0.65 && desiredD < 0.8) {
           desiredSpeed = ds < 14 ? 0 : 1.8;
         }
       } else if (ds > 0 && ds < 56 && (playerPassingParked || playerOutTowardCenter)) {
@@ -854,7 +1113,13 @@ export class TrafficSimulation {
 
     if (agent.kind === 'lead_car' || agent.kind === 'rear_car') {
       const isRear = agent.kind === 'rear_car';
-      const baseLaneD = agent.homeD ?? -Math.max(1.1, halfRoad * 0.5);
+      const lanesPerDir = sample.oneway
+        ? Math.max(1, Math.min(5, sample.lanes))
+        : Math.max(1, Math.floor(sample.lanes / 2));
+      const baseLaneD =
+        agent.laneIndex !== undefined
+          ? computeSameDirLaneD(halfRoad, agent.laneIndex, lanesPerDir, Boolean(sample.oneway))
+          : agent.homeD ?? -Math.max(1.1, halfRoad * 0.5);
       let desiredSpeed = agent.targetSpeed > 0 ? agent.targetSpeed : (sample.speedLimit * 0.88) / 3.6;
       agent.hazardLights = false;
 
@@ -865,6 +1130,7 @@ export class TrafficSimulation {
         return dist > 3 && dist < 24 && getSignalColorAtTime(idx, simTimeSec) !== 'green';
       });
 
+      let rearEmergencyBrake = false;
       if (nearRedSignal) {
         desiredSpeed = 0;
         agent.state = 'stopped_for_signal';
@@ -880,10 +1146,14 @@ export class TrafficSimulation {
         const playerAheadDist = player.s - agent.s;
         const playerSameLane = Math.abs(player.d - agent.d) < 1.85;
 
-        if (isRear && playerSameLane && playerAheadDist > 0 && playerAheadDist < 24) {
-          // Maintain realistic room-mirror following gap behind player (never ram from behind!)
-          if (playerAheadDist < 12) {
-            desiredSpeed = Math.max(0, player.speed * 0.7);
+        if (isRear && playerSameLane && playerAheadDist > 0 && playerAheadDist < 28) {
+          // Maintain realistic room-mirror following gap behind player (never ram a stopped player!)
+          if (playerAheadDist < 13) {
+            desiredSpeed = player.speed < 0.8 ? 0 : Math.max(0, player.speed * 0.65);
+            rearEmergencyBrake = true;
+            agent.state = 'yielding';
+          } else if (playerAheadDist < 19) {
+            desiredSpeed = Math.min(desiredSpeed, Math.max(0, player.speed * 0.82));
             agent.state = 'yielding';
           } else {
             desiredSpeed = Math.min(desiredSpeed, Math.max(0, player.speed * 0.96));
@@ -909,16 +1179,17 @@ export class TrafficSimulation {
         }
       }
 
-      // Avoid colliding with parked vehicles by shifting gently right
+      // Avoid colliding with parked vehicles by shifting gently right (within our travel direction!)
       const parkedAhead = parkedVehicles.find(
         (p) => p.d < 0 && p.s - agent.s > -3 && p.s - agent.s < 24 && Math.abs(p.d - baseLaneD) < 1.9,
       );
+      const maxAvoidD = sample.oneway ? halfRoad - agent.width / 2 - 0.3 : halfRoad * -0.1;
       const targetD = parkedAhead
-        ? Math.min(halfRoad * -0.1, parkedAhead.d + parkedAhead.width / 2 + agent.width / 2 + 0.5)
+        ? Math.min(maxAvoidD, parkedAhead.d + parkedAhead.width / 2 + agent.width / 2 + 0.5)
         : baseLaneD;
       agent.d += (targetD - agent.d) * Math.min(1, dt * 2.5);
 
-      const accel = desiredSpeed < agent.speed ? 6.5 : 2.3;
+      const accel = desiredSpeed < agent.speed ? (rearEmergencyBrake ? 9.5 : 6.5) : 2.3;
       agent.brakeLights = desiredSpeed < agent.speed - 0.6 || desiredSpeed < 0.2;
       if (Math.abs(desiredSpeed - agent.speed) <= accel * dt) {
         agent.speed = desiredSpeed;

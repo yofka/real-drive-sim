@@ -498,8 +498,9 @@ export class RuleEngine {
         }
       }
 
-      // 6c. Lateral clearance passing cyclist or shoulder pedestrian
+      // 6c. Lateral clearance passing cyclist or shoulder pedestrian (same roadway only, not across a median)
       if (
+        !agent.onSeparatedOpposite &&
         (agent.kind === 'cyclist' || agent.kind === 'pedestrian' || agent.kind === 'student') &&
         Math.abs(ds) < 2.2 &&
         !this.evaluatedAgents.has(`pass_${agent.id}`)

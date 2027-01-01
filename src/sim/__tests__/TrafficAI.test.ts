@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { SimulationConfig, TrafficAgent, VehicleState } from '../../types/sim';
 import { buildDrillNarrowRoute } from '../../services/presetRoutes';
 import { ReplayRecorder } from '../ReplayRecorder';
-import { TrafficSimulation } from '../TrafficAI';
+import {
+  TrafficSimulation,
+  computeOncomingLaneD,
+  computeParkedVehicleD,
+  findOppositeCarriagewayAtS,
+} from '../TrafficAI';
 
 const TEST_CONFIG: SimulationConfig = {
   vehicleClass: 'compact',
@@ -474,5 +479,107 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(observedSameDirD.length).toBeGreaterThan(0);
     expect(observedSameDirD.some((d) => d > 0.5)).toBe(true);
   });
+
+  it('places oncoming cars & cyclists on the separated opposite carriageway across the median—never on ego oneway lanes', () => {
+    const samples = Array.from({ length: 120 }, (_, idx) => {
+      const s = idx * 5;
+      return {
+        s,
+        lat: 35.475 + idx * 0.000045,
+        lng: 139.622,
+        x: 0,
+        y: 0,
+        z: -s,
+        heading: 0,
+        grade: 0,
+        roadWidth: 10.5,
+        lanes: 3,
+        oneway: true,
+        speedLimit: 50,
+        category: 'arterial' as const,
+        yellowCenterLine: false,
+        hasSidewalk: true,
+        curvature: 0,
+      };
+    });
+
+    const dualRoute = {
+      ...route,
+      totalLengthMeters: 595,
+      samples,
+      features: [],
+      surroundingRoads: [
+        {
+          id: 'opp_shin_yokohama',
+          points: [
+            { x: 14.5, y: 0, z: 10 },
+            { x: 14.5, y: 0, z: -610 },
+          ],
+          roadWidth: 10.5,
+          lanes: 3,
+          oneway: true,
+          category: 'arterial' as const,
+          yellowCenterLine: false,
+          hasSidewalk: true,
+          isOppositeCarriageway: true,
+        },
+      ],
+    };
+
+    const oppInfo = findOppositeCarriagewayAtS(dualRoute.samples, dualRoute.surroundingRoads, 150);
+    expect(oppInfo).not.toBeNull();
+    expect(oppInfo!.centerD).toBeCloseTo(14.5, 1);
+    expect(oppInfo!.lanes).toBe(3);
+
+    const traffic = new TrafficSimulation(dualRoute, {
+      ...TEST_CONFIG,
+      trafficDensity: 100,
+      pedestrianCyclistDensity: 100,
+      hazardFrequency: 80,
+      segmentStartS: 0,
+      segmentEndS: 595,
+    });
+
+    let sawSeparatedOncomingCar = false;
+    const halfRoad = 5.25;
+    for (let i = 0; i < 320; i++) {
+      const t = i * 0.05;
+      traffic.step(0.05, t, makePlayer(50 + i * 0.8, -3.5, 12.0));
+      for (const a of traffic.agents) {
+        if (a.kind === 'oncoming_car') {
+          // Oncoming cars MUST be across the central median inside the opposite carriageway [9.25, 19.75]
+          expect(a.onSeparatedOpposite).toBe(true);
+          expect(a.d).toBeGreaterThan(halfRoad + 2.5);
+          expect(a.d).toBeLessThan(20.0);
+          sawSeparatedOncomingCar = true;
+        }
+        if (a.kind === 'cyclist' && (a.crossDirection ?? 1) < 0) {
+          // Opposite-direction cyclists MUST ride on the outer curb of the opposite carriageway (~19.1m), NEVER our median!
+          expect(a.onSeparatedOpposite).toBe(true);
+          expect(a.d).toBeGreaterThan(halfRoad + 6.0);
+        }
+        if (a.kind === 'parked_car' || a.kind === 'parked_truck') {
+          // Parked vehicles on oneway=true MUST sit on the left curb (d < -3m), NEVER backwards along the central median!
+          expect(a.d).toBeLessThan(-3.0);
+        }
+      }
+    }
+
+    expect(sawSeparatedOncomingCar).toBe(true);
+  });
+
+  it('aligns oncoming lanes and curb-tucked parked cars accurately on undivided 4-lane 2-way roads', () => {
+    const fourLaneSample = {
+      ...route.samples[0],
+      oneway: false,
+      lanes: 4,
+      roadWidth: 13.0, // halfRoad = 6.5m -> two 3.25m lanes per direction
+    };
+    expect(computeOncomingLaneD(fourLaneSample, null, 0)).toBeCloseTo(4.875, 2); // outer oncoming lane center
+    expect(computeOncomingLaneD(fourLaneSample, null, 1)).toBeCloseTo(1.625, 2); // inner oncoming lane center
+    // Left parked car (width 1.62m) tucks cleanly at left curb (~-5.47m), not middle lane!
+    expect(computeParkedVehicleD(6.5, 1.62, -1)).toBeCloseTo(-5.47, 1);
+  });
 });
+
 

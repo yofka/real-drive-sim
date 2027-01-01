@@ -474,6 +474,10 @@ export interface TrafficAgent {
   state: AgentBehaviorState;
   pedIntent?: PedestrianIntent;
   homeD?: number;
+  /** 0-based lane index within the agent's travel direction (0 = leftmost/curbside lane) */
+  laneIndex?: number;
+  /** True when oncoming traffic runs on a physically separated opposite carriageway across a median */
+  onSeparatedOpposite?: boolean;
   hazardLights: boolean;
   brakeLights: boolean;
   blinker: 'none' | 'left' | 'right';
