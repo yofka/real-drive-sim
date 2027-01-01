@@ -40,9 +40,84 @@ export function buildPlateauTilesetSpec(
   };
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 9000;
+
+/**
+ * Compact fallback bounding-box lookup for major PLATEAU urban municipalities.
+ * Used ONLY when GSI's live reverse geocoder (`mreversegeocoder.gsi.go.jp`) times out or fails
+ * so major PLATEAU areas (Yokohama wards, Tokyo 23 wards/Tama, etc.) never silently degrade.
+ */
+const FALLBACK_PLATEAU_MUNI_BBOXES: ReadonlyArray<{
+  muniCode: string;
+  muniName: string;
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+}> = [
+  // Yokohama wards (Kanagawa-ku / Nishi-ku / Naka-ku / Hodogaya-ku / Kohoku-ku / Tsurumi-ku)
+  { muniCode: '14102', muniName: '横浜市神奈川区 (14102)', minLat: 35.468, maxLat: 35.502, minLng: 139.585, maxLng: 139.660 },
+  { muniCode: '14103', muniName: '横浜市西区 (14103)', minLat: 35.447, maxLat: 35.469, minLng: 139.605, maxLng: 139.638 },
+  { muniCode: '14104', muniName: '横浜市中区 (14104)', minLat: 35.420, maxLat: 35.458, minLng: 139.622, maxLng: 139.675 },
+  { muniCode: '14106', muniName: '横浜市保土ケ谷区 (14106)', minLat: 35.435, maxLat: 35.485, minLng: 139.555, maxLng: 139.606 },
+  { muniCode: '14109', muniName: '横浜市港北区 (14109)', minLat: 35.502, maxLat: 35.565, minLng: 139.590, maxLng: 139.655 },
+  { muniCode: '14101', muniName: '横浜市鶴見区 (14101)', minLat: 35.485, maxLat: 35.545, minLng: 139.655, maxLng: 139.715 },
+  // Tokyo Tama / central Tokyo key areas
+  { muniCode: '13208', muniName: '調布市 (13208)', minLat: 35.635, maxLat: 35.676, minLng: 139.515, maxLng: 139.590 },
+  { muniCode: '13204', muniName: '三鷹市 (13204)', minLat: 35.676, maxLat: 35.706, minLng: 139.520, maxLng: 139.590 },
+  { muniCode: '13203', muniName: '武蔵野市 (13203)', minLat: 35.696, maxLat: 35.724, minLng: 139.530, maxLng: 139.590 },
+  { muniCode: '13229', muniName: '西東京市 (13229)', minLat: 35.715, maxLat: 35.758, minLng: 139.518, maxLng: 139.575 },
+  { muniCode: '13206', muniName: '府中市 (13206)', minLat: 35.650, maxLat: 35.695, minLng: 139.440, maxLng: 139.518 },
+  { muniCode: '13101', muniName: '千代田区 (13101)', minLat: 35.670, maxLat: 35.706, minLng: 139.732, maxLng: 139.782 },
+  { muniCode: '13103', muniName: '港区 (13103)', minLat: 35.625, maxLat: 35.680, minLng: 139.715, maxLng: 139.775 },
+  { muniCode: '13104', muniName: '新宿区 (13104)', minLat: 35.678, maxLat: 35.722, minLng: 139.678, maxLng: 139.740 },
+  { muniCode: '13113', muniName: '渋谷区 (13113)', minLat: 35.643, maxLat: 35.688, minLng: 139.665, maxLng: 139.722 },
+  { muniCode: '13112', muniName: '世田谷区 (13112)', minLat: 35.605, maxLat: 35.678, minLng: 139.585, maxLng: 139.675 },
+  { muniCode: '13115', muniName: '杉並区 (13115)', minLat: 35.668, maxLat: 35.728, minLng: 139.585, maxLng: 139.665 },
+];
+
+export function fallbackMunicipalityFromBbox(point: GeoPoint): ResolvedMunicipality | null {
+  for (const b of FALLBACK_PLATEAU_MUNI_BBOXES) {
+    if (
+      point.lat >= b.minLat &&
+      point.lat <= b.maxLat &&
+      point.lng >= b.minLng &&
+      point.lng <= b.maxLng
+    ) {
+      return { muniCode: b.muniCode, muniName: b.muniName };
+    }
+  }
+  return null;
+}
+
+async function fetchWithRetry(
+  url: string,
+  fetchImpl: typeof fetch,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  retries = 1,
+): Promise<Response | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+      // Retry transient 5xx / 429 errors once; return 2xx and definitive 4xx immediately
+      if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+        return res;
+      }
+    } catch {
+      // Network error or timeout -> retry if attempts remain
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+  return null;
+}
+
 /**
  * Query GSI Japan's free, API-key-free reverse geocoder to obtain the 5-digit JIS
  * municipality code (市区町村コード) for a WGS84 coordinate.
+ * Never permanently caches transient network/5xx failures, and falls back to major
+ * urban PLATEAU bounding boxes if GSI reverse geocoder is temporarily unreachable.
  */
 export async function lookupMunicipalityCode(
   point: GeoPoint,
@@ -53,39 +128,42 @@ export async function lookupMunicipalityCode(
     return muniCache.get(cacheKey) ?? null;
   }
 
-  try {
-    const url = `${GSI_REVERSE_GEOCODE_URL}?lat=${point.lat.toFixed(6)}&lon=${point.lng.toFixed(6)}`;
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(4500) });
-    if (!res.ok) {
+  const url = `${GSI_REVERSE_GEOCODE_URL}?lat=${point.lat.toFixed(6)}&lon=${point.lng.toFixed(6)}`;
+  const res = await fetchWithRetry(url, fetchImpl, DEFAULT_FETCH_TIMEOUT_MS, 1);
+
+  if (res && res.ok) {
+    try {
+      const data = (await res.json()) as {
+        results?: { muniCd?: string | number; lv01Nm?: string };
+      };
+      const rawCode = data.results?.muniCd;
+      if (rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== '') {
+        const muniCode = String(rawCode).trim().padStart(5, '0');
+        if (/^\d{5}$/.test(muniCode)) {
+          const resolved: ResolvedMunicipality = {
+            muniCode,
+            muniName: data.results?.lv01Nm ? `${data.results.lv01Nm} (${muniCode})` : `自治体 ${muniCode}`,
+          };
+          muniCache.set(cacheKey, resolved);
+          return resolved;
+        }
+      }
+      // Definitive empty response (e.g. ocean / outside Japan) -> safe to cache null
       muniCache.set(cacheKey, null);
       return null;
+    } catch {
+      // Malformed/truncated JSON -> do not poison cache; try bbox fallback below
     }
-    const data = (await res.json()) as {
-      results?: { muniCd?: string | number; lv01Nm?: string };
-    };
-    const rawCode = data.results?.muniCd;
-    if (rawCode === undefined || rawCode === null || String(rawCode).trim() === '') {
-      muniCache.set(cacheKey, null);
-      return null;
-    }
-    const muniCode = String(rawCode).trim().padStart(5, '0');
-    if (!/^\d{5}$/.test(muniCode)) {
-      muniCache.set(cacheKey, null);
-      return null;
-    }
-    const resolved: ResolvedMunicipality = {
-      muniCode,
-      muniName: data.results?.lv01Nm ? `${data.results.lv01Nm} (${muniCode})` : `自治体 ${muniCode}`,
-    };
-    muniCache.set(cacheKey, resolved);
-    return resolved;
-  } catch {
-    return null;
   }
+
+  // Transient timeout / 5xx / offline -> never poison muniCache; use urban bbox fallback if inside one
+  return fallbackMunicipalityFromBbox(point);
 }
 
 /**
- * Probe whether a PLATEAU composite tileset.json exists and returns valid 3D Tiles JSON.
+ * Probe whether a PLATEAU composite tileset.json exists and returns non-empty 3D Tiles JSON.
+ * Only definitively caches `false` on HTTP 404/400/410 or definitively empty `{ root: { children: [] } }`.
+ * Transient network timeouts / 5xx errors are retried once and NEVER permanently cached as false.
  */
 async function probePlateauTileset(
   tilesetUrl: string,
@@ -94,12 +172,17 @@ async function probePlateauTileset(
   if (probeCache.has(tilesetUrl)) {
     return probeCache.get(tilesetUrl)!;
   }
-  try {
-    const res = await fetchImpl(tilesetUrl, { signal: AbortSignal.timeout(4500) });
-    if (!res.ok) {
+  const res = await fetchWithRetry(tilesetUrl, fetchImpl, DEFAULT_FETCH_TIMEOUT_MS, 1);
+  if (!res) {
+    return false;
+  }
+  if (!res.ok) {
+    if (res.status === 404 || res.status === 400 || res.status === 410) {
       probeCache.set(tilesetUrl, false);
-      return false;
     }
+    return false;
+  }
+  try {
     const json = (await res.json()) as {
       root?: { content?: unknown; children?: unknown[] };
     };
@@ -160,9 +243,13 @@ export async function resolvePlateauDatasetsForRoute(
     }
   }
 
-  const muniResults = await Promise.all(
-    probePoints.map((pt) => lookupMunicipalityCode(pt, fetchImpl)),
-  );
+  // Query GSI reverse geocoder in small batches of 2 so concurrent DEM/Ortho downloads don't starve or throttle it
+  const muniResults: Array<ResolvedMunicipality | null> = [];
+  for (let i = 0; i < probePoints.length; i += 2) {
+    const batch = probePoints.slice(i, i + 2);
+    const batchRes = await Promise.all(batch.map((pt) => lookupMunicipalityCode(pt, fetchImpl)));
+    muniResults.push(...batchRes);
+  }
   const uniqueMunis = new Map<string, ResolvedMunicipality>();
   for (const m of muniResults) {
     if (m && !uniqueMunis.has(m.muniCode) && uniqueMunis.size < 4) {
@@ -205,7 +292,36 @@ export async function resolvePlateauDatasetsForRoute(
     candidates.map((c) => probePlateauTileset(c.tilesetUrl, fetchImpl)),
   );
 
-  return candidates.filter((_, idx) => availability[idx]);
+  const resolved = candidates.filter((_, idx) => availability[idx]);
+
+  // If a municipality's `bldg` maxlod3 probe returned false, try falling back to `maxlod2`
+  if (bldgLod === 'maxlod3') {
+    const hasBldgMuni = new Set(
+      resolved.filter((r) => r.featureType === 'bldg').map((r) => r.muniCode),
+    );
+    const missingMunis = Array.from(uniqueMunis.values()).filter((m) => !hasBldgMuni.has(m.muniCode));
+    if (missingMunis.length > 0) {
+      const fallbacks = missingMunis.map((m) => {
+        const built = buildPlateauTilesetSpec(m.muniCode, 'bldg', 'maxlod2', textured);
+        return {
+          muniCode: m.muniCode,
+          muniName: m.muniName,
+          featureType: 'bldg' as const,
+          tilesetUrl: built.tilesetUrl,
+          spec: built.spec,
+          lod: 'maxlod2' as const,
+        };
+      });
+      const fbAvail = await Promise.all(
+        fallbacks.map((c) => probePlateauTileset(c.tilesetUrl, fetchImpl)),
+      );
+      for (let i = 0; i < fallbacks.length; i++) {
+        if (fbAvail[i]) resolved.push(fallbacks[i]);
+      }
+    }
+  }
+
+  return resolved;
 }
 
 /**

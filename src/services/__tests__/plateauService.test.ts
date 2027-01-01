@@ -151,4 +151,43 @@ describe('plateauService', () => {
     const res = await resolvePlateauDatasetsForRoute(samples, { preset: 'osm_detailed' });
     expect(res).toEqual([]);
   });
+
+  it('recovers via Yokohama bbox fallback when GSI reverse geocoder fails and retries transient 503 on PLATEAU probe', async () => {
+    let bldgAttempts = 0;
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('LonLatToAddress')) {
+        // Simulate GSI reverse geocoder outage / timeout
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      if (url.includes('14102-bldg-maxlod2-latest')) {
+        bldgAttempts++;
+        if (bldgAttempts === 1) {
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({
+            asset: { version: '1.0' },
+            root: { children: [{ content: { uri: 'bldg/tileset.json' } }] },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ asset: { version: '1.0' }, root: { children: [] } }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const samples = [makeSample(35.4754, 139.6227, 0)]; // Izumicho, Kanagawa-ku, Yokohama
+    const datasets = await resolvePlateauDatasetsForRoute(samples, {
+      preset: 'plateau_standard',
+      includeStructures: false,
+      textured: true,
+      fetchImpl: mockFetch,
+    });
+
+    expect(bldgAttempts).toBe(2);
+    expect(datasets.map((d) => `${d.muniCode}:${d.featureType}`)).toEqual(['14102:bldg']);
+  });
 });
+

@@ -599,8 +599,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             new URLSearchParams(window.location.search).get('audit') === '1') ||
           (hud?.sceneAudit && !hud.sceneAudit.passed)) && (
           <div
+            className="plateau-status-pill"
             style={{
-              marginTop: 6,
               padding: '5px 9px',
               borderRadius: 10,
               background: 'rgba(15, 23, 34, 0.78)',
@@ -627,7 +627,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                         })`
                     : hud.plateauStatus.state === 'loading'
                       ? 'PLATEAU 3D読込中…'
-                      : 'OSM高精細フォールバック'}
+                      : `OSM高精細フォールバック${
+                          hud.plateauStatus.unavailableReason
+                            ? ` (${hud.plateauStatus.unavailableReason})`
+                            : ''
+                        }`}
                 </span>
                 {hud.plateauStatus.state === 'active' && (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
@@ -650,6 +654,17 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       ▼
                     </button>
                   </span>
+                )}
+                {hud.plateauStatus.state === 'unavailable' && (
+                  <button
+                    type="button"
+                    className="switch-btn"
+                    style={{ padding: '1px 6px', fontSize: '0.64rem' }}
+                    onClick={() => engineRef.current?.retryPlateau()}
+                    title="PLATEAU 3D都市モデルの読込を再試行"
+                  >
+                    再読込
+                  </button>
                 )}
               </div>
             )}
@@ -681,21 +696,23 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             </div>
           </div>
         )}
-      </div>
 
-      {/* Real-Time Violation / Warning / Praise Toasts (City Car Driving style) */}
-      <div className="toast-stack">
-        {toasts.map(({ id, incident }) => (
-          <div key={id} className={`rule-toast ${incident.severity}`}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '0.84rem' }}>
-              <span>{incident.title}</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>
-                {incident.scoreDelta > 0 ? `+${incident.scoreDelta}` : incident.scoreDelta}点
-              </span>
-            </div>
-            <div style={{ fontSize: '0.76rem', opacity: 0.94 }}>{incident.detail}</div>
+        {/* Real-Time Violation / Warning / Praise Toasts (stacked below status pill so they never overlap) */}
+        {toasts.length > 0 && (
+          <div className="toast-stack">
+            {toasts.map(({ id, incident }) => (
+              <div key={id} className={`rule-toast ${incident.severity}`}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '0.84rem' }}>
+                  <span>{incident.title}</span>
+                  <span style={{ fontFamily: 'var(--font-mono)' }}>
+                    {incident.scoreDelta > 0 ? `+${incident.scoreDelta}` : incident.scoreDelta}点
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.76rem', opacity: 0.94 }}>{incident.detail}</div>
+              </div>
+            ))}
           </div>
-        ))}
+        )}
       </div>
 
       {/* Stop Sign Live Check Assist */}

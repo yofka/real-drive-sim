@@ -118,4 +118,94 @@ describe('VehiclePhysics', () => {
     expect(upCar.state.speed).toBeGreaterThanOrEqual(0);
     expect(upCar.state.roadPitch).toBeGreaterThan(0.04);
   });
+
+  it('allows wide right turns across opposite multi-lane carriageways at intersections without false curb contact', () => {
+    const samples = Array.from({ length: 50 }, (_, idx) => {
+      const s = idx * 4;
+      return {
+        s,
+        lat: 35.475 + idx * 0.000036,
+        lng: 139.622,
+        x: 0,
+        y: 0,
+        z: -s,
+        heading: 0,
+        grade: 0,
+        roadWidth: 10.5,
+        lanes: 3,
+        oneway: true,
+        speedLimit: 50,
+        category: 'arterial' as const,
+        yellowCenterLine: false,
+        hasSidewalk: true,
+        curvature: 0,
+      };
+    });
+
+    const surroundingRoads = [
+      {
+        id: 'opp_carriageway',
+        points: [
+          { x: 14.5, y: 0, z: 0 },
+          { x: 14.5, y: 0, z: -200 },
+        ],
+        roadWidth: 10.5,
+        lanes: 3,
+        oneway: true,
+        category: 'arterial' as const,
+        yellowCenterLine: false,
+        hasSidewalk: true,
+        isOppositeCarriageway: true,
+      },
+      {
+        id: 'cross_street',
+        points: [
+          { x: -40, y: 0, z: -100 },
+          { x: 40, y: 0, z: -100 },
+        ],
+        roadWidth: 9.0,
+        lanes: 2,
+        oneway: false,
+        category: 'arterial' as const,
+        yellowCenterLine: false,
+        hasSidewalk: true,
+        isOppositeCarriageway: false,
+      },
+    ];
+
+    const features = [
+      {
+        id: 'sig_izumicho',
+        kind: 'traffic_signal' as const,
+        s: 100,
+        lat: 35.4754,
+        lng: 139.6227,
+        x: 0,
+        y: 0,
+        z: -100,
+        heading: 0,
+        label: '泉町交差点',
+      },
+    ];
+
+    const car = new VehiclePhysics('compact', 'clear', samples, 96, false);
+    // Vehicle swings right across the median gap & opposite 3-lane carriageway at Izumicho (z=-100, x=+13)
+    car.state.x = 13.0;
+    car.state.z = -100;
+    car.state.s = 100;
+    car.state.d = 13.0;
+    car.state.speed = 6.0;
+
+    expect(car.constrainToCorridor(samples, surroundingRoads, features)).toBe(false);
+    expect(car.state.speed).toBe(6.0);
+
+    // Away from any intersection (z=-24, 76m before junction), drifting off road into median/sidewalk MUST still register curb hit
+    car.state.x = 11.0;
+    car.state.z = -24;
+    car.state.s = 24;
+    car.state.d = 11.0;
+    expect(car.constrainToCorridor(samples, surroundingRoads, features)).toBe(true);
+    expect(car.state.speed).toBeLessThan(6.0);
+  });
 });
+

@@ -12,6 +12,7 @@ import type {
 import { computeEcefToLocalEusMatrixElements } from '../services/geoProjection';
 import { estimateJapanGeoidHeight } from '../services/japanGeoid';
 import {
+  clearPlateauServiceCache,
   resolvePlateauDatasetsForRoute,
   selectPlateauDatasetsForSettings,
 } from '../services/plateauService';
@@ -32,6 +33,7 @@ export interface PlateauStatusSnapshot {
   activeExtraTiles: number;
   localBuildingCells: number;
   usingOsmFallback: boolean;
+  unavailableReason?: string;
   sanitizedBuildingCount: number;
   muniCodes: string[];
   autoHeightCorrection: number;
@@ -437,6 +439,7 @@ export class PlateauTilesManager {
   private manualHeightOffset: number;
   private sanitizedBuildingCount = 0;
   private state: PlateauStatusSnapshot['state'] = 'idle';
+  private unavailableReason: string | undefined = undefined;
   private muniCodes: string[] = [];
 
   constructor(
@@ -482,8 +485,28 @@ export class PlateauTilesManager {
       return;
     }
 
+    this.unavailableReason = undefined;
     this.state = 'loading';
     void this.initTilesets();
+  }
+
+  /**
+   * Clear negative lookup caches and re-attempt PLATEAU tileset discovery & streaming.
+   */
+  public retry(): void {
+    if (this.disposed || !this.camera || !this.webglRenderer) return;
+    if (
+      this.route.source !== 'osm' ||
+      this.settings.preset === 'osm_detailed' ||
+      this.settings.preset === 'lightweight'
+    ) {
+      return;
+    }
+    if (this.state === 'loading' || this.tilesets.length > 0) return;
+    clearPlateauServiceCache();
+    this.unavailableReason = undefined;
+    this.state = 'loading';
+    void this.initTilesets(true);
   }
 
   public onTerrainReady(): void {
@@ -578,6 +601,7 @@ export class PlateauTilesManager {
       activeExtraTiles,
       localBuildingCells: this.latestLocalCoverage.localBuildingCells,
       usingOsmFallback: !this.plateauBuildingsActive,
+      unavailableReason: this.unavailableReason,
       sanitizedBuildingCount: this.sanitizedBuildingCount,
       muniCodes: this.muniCodes,
       autoHeightCorrection: this.autoHeightCorrection,
@@ -604,8 +628,10 @@ export class PlateauTilesManager {
     this.transformGroup.updateMatrixWorld(true);
   }
 
-  private async initTilesets(): Promise<void> {
-    let selected = selectPlateauDatasetsForSettings(this.route.plateauDatasets, this.settings);
+  private async initTilesets(forceResolve = false): Promise<void> {
+    let selected = forceResolve
+      ? []
+      : selectPlateauDatasetsForSettings(this.route.plateauDatasets, this.settings);
 
     if (selected.length === 0) {
       const resolved = await resolvePlateauDatasetsForRoute(this.route.samples, {
@@ -619,10 +645,18 @@ export class PlateauTilesManager {
 
     if (this.disposed) return;
     if (selected.length === 0) {
+      this.unavailableReason = 'API応答なし/非対応';
       this.state = 'unavailable';
+      console.warn(
+        '[PLATEAU] No datasets resolved for route origin:',
+        this.route.origin,
+        'preset:',
+        this.settings.preset,
+      );
       return;
     }
 
+    this.unavailableReason = undefined;
     this.muniCodes = Array.from(new Set(selected.map((d) => d.muniCode)));
 
     const draco = new DRACOLoader();

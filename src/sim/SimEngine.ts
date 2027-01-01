@@ -419,9 +419,13 @@ export class SimEngine {
     if (!this.paused) {
       this.simTimeSec += dt;
 
-      // 1. Physics & corridor check
+      // 1. Physics & corridor check (intersection & real surrounding-road aware)
       this.physics.step(dt, input, this.route.samples);
-      const hitBoundary = this.physics.constrainToCorridor(this.route.samples);
+      const hitBoundary = this.physics.constrainToCorridor(
+        this.route.samples,
+        this.route.surroundingRoads,
+        this.route.features,
+      );
 
       // 2. Traffic & Signals
       this.traffic.step(dt, this.simTimeSec, this.physics.state);
@@ -546,6 +550,10 @@ export class SimEngine {
 
   public adjustPlateauHeightOffset(deltaMeters: number): number {
     return this.plateauManager.adjustManualHeightOffset(deltaMeters);
+  }
+
+  public retryPlateau(): void {
+    this.plateauManager.retry();
   }
 
   private scheduleSceneAudit(): void {

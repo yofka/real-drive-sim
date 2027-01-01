@@ -2,7 +2,9 @@ import {
   VEHICLE_SPECS,
   type ControlInputState,
   type GearPosition,
+  type RouteFeature,
   type RouteSample,
+  type SurroundingRoadWay,
   type VehicleClassId,
   type VehicleSpec,
   type VehicleState,
@@ -228,20 +230,157 @@ export class VehiclePhysics {
   }
 
   /**
-   * Soft boundary clamp only if vehicle wanders far beyond sidewalk/buildings (> halfRoad + 3.8m).
+   * Soft boundary clamp only if vehicle wanders beyond the drivable roadway + sidewalk margin.
+   * At intersections and turns (e.g. wide right turns crossing a multi-lane dual carriageway
+   * such as Yokohama Shin-Yokohama Dori / Izumicho), real intersecting roads, opposite
+   * carriageways within the junction opening, and the open intersection box are treated as
+   * paved roadway rather than a curb collision.
    */
-  public constrainToCorridor(samples: RouteSample[]): boolean {
+  public constrainToCorridor(
+    samples: RouteSample[],
+    surroundingRoads?: SurroundingRoadWay[],
+    features?: RouteFeature[],
+  ): boolean {
     const frenet = worldToFrenet(samples, this.state.x, this.state.z, this.state.s);
     const maxOffset = frenet.sample.roadWidth / 2 + (frenet.sample.hasSidewalk ? 2.4 : 1.4);
-    if (Math.abs(frenet.d) > maxOffset) {
-      const clampedD = Math.sign(frenet.d) * maxOffset;
-      const clamped = frenetToWorld(samples, frenet.s, clampedD);
-      this.state.x = clamped.x;
-      this.state.z = clamped.z;
-      this.state.d = clampedD;
-      this.state.speed *= 0.45;
-      return true;
+    if (Math.abs(frenet.d) <= maxOffset) {
+      return false;
     }
-    return false;
+
+    const px = this.state.x;
+    const pz = this.state.z;
+    const absD = Math.abs(frenet.d);
+    const nearJunction = isNearIntersectionOrBend(
+      samples,
+      frenet.s,
+      px,
+      pz,
+      surroundingRoads,
+      features,
+    );
+
+    if (absD <= 32) {
+      // 1. Physically on a real intersecting / connecting OSM street (non-opposite)
+      if (surroundingRoads && isPointOnSurroundingRoad(px, pz, surroundingRoads, false)) {
+        return false;
+      }
+
+      // 2. Inside an intersection / right-turn zone: crossing the median opening & opposite
+      //    carriageway lanes is legal paved asphalt, not a curb contact.
+      if (nearJunction) {
+        if (surroundingRoads && isPointOnSurroundingRoad(px, pz, surroundingRoads, true)) {
+          return false;
+        }
+        if (absD <= maxOffset + 14.0) {
+          return false;
+        }
+      }
+    }
+
+    const clampLimit = nearJunction ? maxOffset + 14.0 : maxOffset;
+    const clampedD = Math.sign(frenet.d) * clampLimit;
+    const clamped = frenetToWorld(samples, frenet.s, clampedD);
+    this.state.x = clamped.x;
+    this.state.z = clamped.z;
+    this.state.d = clampedD;
+    this.state.speed *= 0.45;
+    return true;
   }
 }
+
+function distPointToSeg2D(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const vx = bx - ax;
+  const vz = bz - az;
+  const lenSq = vx * vx + vz * vz;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, pz - az);
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (pz - az) * vz) / lenSq));
+  return Math.hypot(px - (ax + vx * t), pz - (az + vz * t));
+}
+
+function isPointOnSurroundingRoad(
+  px: number,
+  pz: number,
+  roads: SurroundingRoadWay[],
+  includeOpposite: boolean,
+): boolean {
+  for (let r = 0; r < roads.length; r++) {
+    const road = roads[r];
+    if (!includeOpposite && road.isOppositeCarriageway) continue;
+    if (road.points.length < 2) continue;
+    const halfAllow = Math.max(2.6, road.roadWidth * 0.5) + 1.8;
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const a = road.points[i];
+      const b = road.points[i + 1];
+      if (distPointToSeg2D(px, pz, a.x, a.z, b.x, b.z) <= halfAllow) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isNearIntersectionOrBend(
+  samples: RouteSample[],
+  s: number,
+  px: number,
+  pz: number,
+  surroundingRoads?: SurroundingRoadWay[],
+  features?: RouteFeature[],
+): boolean {
+  // 1. Near a known signal, turn maneuver, crosswalk, or stop sign
+  if (features) {
+    for (let i = 0; i < features.length; i++) {
+      const f = features[i];
+      if (
+        f.kind === 'traffic_signal' ||
+        f.kind === 'turn_right' ||
+        f.kind === 'turn_left' ||
+        f.kind === 'crosswalk' ||
+        f.kind === 'stop_sign'
+      ) {
+        if (Math.abs(f.s - s) <= 28 || Math.hypot(f.x - px, f.z - pz) <= 28) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 2. Near any non-opposite intersecting OSM road
+  if (surroundingRoads) {
+    for (let r = 0; r < surroundingRoads.length; r++) {
+      const road = surroundingRoads[r];
+      if (road.isOppositeCarriageway || road.points.length < 2) continue;
+      for (let i = 0; i < road.points.length - 1; i++) {
+        const a = road.points[i];
+        const b = road.points[i + 1];
+        if (distPointToSeg2D(px, pz, a.x, a.z, b.x, b.z) <= road.roadWidth * 0.5 + 16) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3. Sharp heading change (>= 22 deg) along ego route within +/- 24m (unmarked intersection turn)
+  if (samples.length >= 3) {
+    let minH: number | null = null;
+    for (let i = 0; i < samples.length; i++) {
+      const smp = samples[i];
+      if (Math.abs(smp.s - s) > 24) continue;
+      if (minH === null) {
+        minH = smp.heading;
+      } else if (Math.abs(normalizeAngle(smp.heading - minH)) >= 0.38) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
