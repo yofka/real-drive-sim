@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import {
   computeDynamicOsmHandoff,
   computeFlatRoadsideHeightCorrection,
+  enhanceUntexturedPlateauBuildingMesh,
   evaluatePlateauLocalCoverage,
   sanitizeMeshRoadIntrusions,
 } from '../PlateauTilesManager';
@@ -191,5 +192,65 @@ describe('PlateauTilesManager road sanitizer & flat-roadside calibration', () =>
     const s5 = computeDynamicOsmHandoff(true, true, 2800, s2.lowCoverageSinceMs, 1200);
     expect(s5).toEqual({ plateauActive: true, lowCoverageSinceMs: null });
   });
+
+  it('colors untextured PLATEAU buildings per _BATCHID with darker roofs and crisp outlines while skipping sanitized intrusions and textured meshes', () => {
+    const samples = makeStraightSamples();
+    const mesh = buildBatchedBoxMesh([
+      // Batch 0: intruding into the road -> will be stripped by sanitizeMeshRoadIntrusions
+      { batchId: 0, cx: 0, cy: 3, cz: -30, w: 6, h: 6, d: 6 },
+      // Batch 1 & Batch 2: adjacent untextured roadside buildings
+      { batchId: 1, cx: 14, cy: 5, cz: -30, w: 8, h: 10, d: 8 },
+      { batchId: 2, cx: 24, cy: 6, cz: -30, w: 8, h: 12, d: 8 },
+    ]);
+    mesh.material = new THREE.MeshStandardMaterial({ color: 0xffffff });
+    mesh.geometry.computeVertexNormals();
+
+    expect(sanitizeMeshRoadIntrusions(mesh, samples, 0.55)).toBe(1);
+    expect(enhanceUntexturedPlateauBuildingMesh(mesh)).toBe(true);
+
+    const mat = mesh.material as THREE.MeshStandardMaterial;
+    expect(mat.vertexColors).toBe(true);
+
+    const colorAttr = mesh.geometry.getAttribute('color') as THREE.BufferAttribute;
+    const normAttr = mesh.geometry.getAttribute('normal') as THREE.BufferAttribute;
+    const batchAttr = mesh.geometry.getAttribute('_BATCHID') as THREE.BufferAttribute;
+    expect(colorAttr).toBeDefined();
+
+    // Verify distinct buildings (batch 1 vs batch 2) receive distinct wall luminance/RGB
+    // and roof vertices (normal.y > 0.62) are darker than wall vertices on the same building
+    let b1WallLum = -1;
+    let b1RoofLum = -1;
+    let b2WallLum = -1;
+    for (let i = 0; i < colorAttr.count; i++) {
+      const bid = Math.round(batchAttr.getX(i));
+      const ny = normAttr.getY(i);
+      const lum = colorAttr.getX(i) * 0.299 + colorAttr.getY(i) * 0.587 + colorAttr.getZ(i) * 0.114;
+      if (bid === 1 && Math.abs(ny) < 0.2 && b1WallLum < 0) b1WallLum = lum;
+      if (bid === 1 && ny > 0.8 && b1RoofLum < 0) b1RoofLum = lum;
+      if (bid === 2 && Math.abs(ny) < 0.2 && b2WallLum < 0) b2WallLum = lum;
+    }
+    expect(b1WallLum).toBeGreaterThan(0);
+    expect(b1RoofLum).toBeGreaterThan(0);
+    expect(b1RoofLum).toBeLessThan(b1WallLum * 0.8);
+    expect(Math.abs(b1WallLum - b2WallLum)).toBeGreaterThan(0.01);
+
+    // Outline LineSegments child exists and has ZERO vertices inside the sanitized road intrusion (x ~ 0)
+    const outline = mesh.children.find((c) => c instanceof THREE.LineSegments) as THREE.LineSegments | undefined;
+    expect(outline).toBeDefined();
+    const edgePos = outline!.geometry.getAttribute('position') as THREE.BufferAttribute;
+    expect(edgePos.count).toBeGreaterThan(0);
+    for (let i = 0; i < edgePos.count; i++) {
+      expect(Math.abs(edgePos.getX(i))).toBeGreaterThan(8.0);
+    }
+
+    // Photo-textured meshes (mat.map present) MUST be preserved untouched
+    const texMesh = buildBatchedBoxMesh([{ batchId: 5, cx: 14, cy: 5, cz: -50, w: 8, h: 10, d: 8 }]);
+    const texMat = new THREE.MeshStandardMaterial({ map: new THREE.Texture() });
+    texMesh.material = texMat;
+    expect(enhanceUntexturedPlateauBuildingMesh(texMesh)).toBe(false);
+    expect(texMat.vertexColors).toBe(false);
+    expect(texMesh.children).toHaveLength(0);
+  });
 });
+
 

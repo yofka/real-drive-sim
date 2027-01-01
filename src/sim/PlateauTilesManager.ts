@@ -399,6 +399,222 @@ export function computeFlatRoadsideHeightCorrection(
   return null;
 }
 
+/** Realistic Japanese urban exterior wall palette (muted off-whites, warm creams, architectural concrete & sand) */
+const JAPANESE_FACADE_PALETTE = [
+  0xeeeae1, // warm off-white plaster
+  0xdcd8d0, // light warm gray
+  0xc9d1d9, // cool concrete gray
+  0xe7dccb, // pale beige / sand
+  0xc2c8cf, // architectural concrete
+  0xe4dad1, // soft cream / stone
+  0xd3d8df, // cool silver-gray
+  0xd8d0c3, // warm mortar / taupe
+  0xebe6dd, // ivory apartment wall
+  0xbec6ce, // medium slate concrete
+  0xded4c6, // pale sandstone
+  0xcfd5da, // neutral light gray
+];
+
+/** Distinct darker Japanese roof tones (slate, waterproof concrete, charcoal tile, muted brown) */
+const JAPANESE_ROOF_PALETTE = [
+  0x5c6672, // dark slate gray
+  0x6b655f, // warm charcoal tile
+  0x767f89, // waterproof roof concrete
+  0x6e5d55, // muted terracotta-brown
+  0x555f6b, // cool steel roof
+  0x696d73, // weathered concrete roof
+];
+
+function hashBuildingId(id: number): number {
+  let x = (id * 2654435761) >>> 0;
+  x = ((x ^ (x >>> 16)) * 2246822519) >>> 0;
+  x = ((x ^ (x >>> 13)) * 3266489917) >>> 0;
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+
+/**
+ * Pure helper: visually upgrades untextured PLATEAU building meshes (`!mat.map`) so individual
+ * buildings are immediately distinguishable with strong 3D depth:
+ * 1) Per-`_BATCHID` realistic Japanese facade tones (via vertex colors)
+ * 2) Distinct darker rooftop colors via world-space surface normals (`worldNormal.y > 0.62`)
+ * 3) Subtle directional wall-facet contrast + vertical grounding gradient (fake AO)
+ * 4) Crisp batched architectural edge outlines (`THREE.EdgesGeometry`, 26 deg threshold)
+ *
+ * Textured PLATEAU meshes (with real photo `mat.map`) are left untouched.
+ * MUST be invoked AFTER `sanitizeMeshRoadIntrusions` so removed buildings leave no outlines.
+ */
+export function enhanceUntexturedPlateauBuildingMesh(
+  mesh: THREE.Mesh,
+  sharedEdgeMaterial?: THREE.LineBasicMaterial,
+): boolean {
+  if (!mesh.geometry || mesh.userData.__plateauStyled) return false;
+
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  // Preserve authentic photo-textured PLATEAU tiles untouched
+  const hasPhotoTexture = mats.some(
+    (m) => m && 'map' in m && Boolean((m as THREE.MeshStandardMaterial).map),
+  );
+  if (hasPhotoTexture) {
+    mesh.userData.__plateauStyled = true;
+    return false;
+  }
+
+  const geo = mesh.geometry;
+  const posAttr = geo.getAttribute('position');
+  if (!posAttr || posAttr.count < 3) return false;
+
+  // Ensure normals exist for wall-vs-roof & directional facet contrast
+  if (!geo.getAttribute('normal')) {
+    geo.computeVertexNormals();
+  }
+  const normAttr = geo.getAttribute('normal');
+  const batchAttr =
+    geo.getAttribute('_BATCHID') ??
+    geo.getAttribute('_FEATURE_ID_0') ??
+    geo.getAttribute('_batchid');
+
+  mesh.updateMatrixWorld(true);
+  const normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+  const vPos = new THREE.Vector3();
+  const vNorm = new THREE.Vector3();
+
+  // Pass 1: find world Y range per building ID for subtle vertical AO grounding gradient
+  const buildingYBounds = new Map<number, { minY: number; maxY: number }>();
+  const vertBatchIds = new Int32Array(posAttr.count);
+  const vertWorldY = new Float32Array(posAttr.count);
+
+  for (let i = 0; i < posAttr.count; i++) {
+    vPos.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+    vertWorldY[i] = vPos.y;
+    const bid = batchAttr
+      ? Math.round(batchAttr.getX(i))
+      : ((Math.floor(vPos.x / 18) * 73856093) ^ (Math.floor(vPos.z / 18) * 19349663)) & 0x7fffffff;
+    vertBatchIds[i] = bid;
+
+    let b = buildingYBounds.get(bid);
+    if (!b) {
+      b = { minY: vPos.y, maxY: vPos.y };
+      buildingYBounds.set(bid, b);
+    } else {
+      if (vPos.y < b.minY) b.minY = vPos.y;
+      if (vPos.y > b.maxY) b.maxY = vPos.y;
+    }
+  }
+
+  // Pass 2: assign per-vertex architectural wall/roof color with facet contrast & vertical AO
+  const colors = new Float32Array(posAttr.count * 3);
+  const tmpColor = new THREE.Color();
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const bid = vertBatchIds[i];
+    const h1 = hashBuildingId(bid + 17);
+    const h2 = hashBuildingId(bid * 31 + 101);
+
+    let ny = 0;
+    let nx = 0;
+    let nz = 0;
+    if (normAttr) {
+      vNorm.fromBufferAttribute(normAttr, i).applyMatrix3(normalMatrix).normalize();
+      nx = vNorm.x;
+      ny = vNorm.y;
+      nz = vNorm.z;
+    }
+
+    const isRoof = ny > 0.62;
+    if (isRoof) {
+      const roofHex = JAPANESE_ROOF_PALETTE[Math.floor(h2 * JAPANESE_ROOF_PALETTE.length)];
+      tmpColor.setHex(roofHex);
+      const roofJitter = 0.92 + h1 * 0.16;
+      tmpColor.multiplyScalar(roofJitter);
+    } else {
+      const wallHex = JAPANESE_FACADE_PALETTE[Math.floor(h1 * JAPANESE_FACADE_PALETTE.length)];
+      tmpColor.setHex(wallHex);
+      const wallJitter = 0.93 + h2 * 0.14;
+      // Subtle directional facet separation so perpendicular walls stay distinct even in shadow
+      const facetShade = 0.9 + 0.1 * (nx * 0.65 + nz * 0.76);
+      const bounds = buildingYBounds.get(bid);
+      const span = bounds ? Math.max(3.5, bounds.maxY - bounds.minY) : 10;
+      const hFrac = bounds ? Math.max(0, Math.min(1, (vertWorldY[i] - bounds.minY) / span)) : 0.5;
+      const ao = 0.87 + 0.15 * Math.sqrt(hFrac);
+      tmpColor.multiplyScalar(wallJitter * facetShade * ao);
+    }
+
+    colors[i * 3] = Math.min(1, Math.max(0, tmpColor.r));
+    colors[i * 3 + 1] = Math.min(1, Math.max(0, tmpColor.g));
+    colors[i * 3 + 2] = Math.min(1, Math.max(0, tmpColor.b));
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  for (const mat of mats) {
+    if (!mat) continue;
+    if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshLambertMaterial) {
+      mat.vertexColors = true;
+      mat.color.setHex(0xffffff);
+      if (mat instanceof THREE.MeshStandardMaterial) {
+        mat.roughness = Math.max(mat.roughness, 0.82);
+        mat.metalness = Math.min(mat.metalness, 0.08);
+      }
+      mat.needsUpdate = true;
+    }
+  }
+
+  // Pass 3: crisp batched architectural edge outlines (26 deg catches building corners & rooflines)
+  // Build from non-degenerate triangles only so road-sanitized buildings never leave ghost outlines.
+  const idx = geo.getIndex();
+  let edgeSourceGeo: THREE.BufferGeometry = geo;
+  let ownsCleanGeo = false;
+  if (idx) {
+    const cleanIndices: number[] = [];
+    const va = new THREE.Vector3();
+    const vb = new THREE.Vector3();
+    const vc = new THREE.Vector3();
+    for (let t = 0; t < idx.count; t += 3) {
+      const i0 = idx.getX(t);
+      const i1 = idx.getX(t + 1);
+      const i2 = idx.getX(t + 2);
+      if (i0 === i1 || i1 === i2 || i2 === i0) continue;
+      va.fromBufferAttribute(posAttr, i0);
+      vb.fromBufferAttribute(posAttr, i1);
+      vc.fromBufferAttribute(posAttr, i2);
+      if (va.distanceToSquared(vb) < 1e-6 || vb.distanceToSquared(vc) < 1e-6) continue;
+      cleanIndices.push(i0, i1, i2);
+    }
+    if (cleanIndices.length < idx.count) {
+      const cleanGeo = new THREE.BufferGeometry();
+      cleanGeo.setAttribute('position', posAttr);
+      cleanGeo.setIndex(cleanIndices);
+      edgeSourceGeo = cleanGeo;
+      ownsCleanGeo = true;
+    }
+  }
+
+  const edgesGeo = new THREE.EdgesGeometry(edgeSourceGeo, 26);
+  if (ownsCleanGeo) {
+    edgeSourceGeo.dispose();
+  }
+  if (edgesGeo.attributes.position && edgesGeo.attributes.position.count > 0) {
+    const edgeMat =
+      sharedEdgeMaterial ??
+      new THREE.LineBasicMaterial({
+        color: 0x334155,
+        transparent: true,
+        opacity: 0.34,
+        fog: true,
+        depthWrite: false,
+      });
+    const outline = new THREE.LineSegments(edgesGeo, edgeMat);
+    outline.name = '__plateau_outline';
+    outline.renderOrder = 1;
+    mesh.add(outline);
+  } else {
+    edgesGeo.dispose();
+  }
+
+  mesh.userData.__plateauStyled = true;
+  return true;
+}
+
 /**
  * Streams official Project PLATEAU 3D Tiles (bldg, brid, frn, veg) directly into the
  * Three.js driving simulator world, aligned to real-drive-sim's local EUS coordinate frame.
@@ -420,6 +636,7 @@ export class PlateauTilesManager {
   private readonly sanitizedScenes = new WeakSet<THREE.Object3D>();
   private readonly pendingCalibrationScenes = new Map<THREE.Object3D, number>();
   private readonly visibleBuildingTiles = new Map<THREE.Object3D, VisibleBuildingTileSummary>();
+  private readonly sharedEdgeMaterial: THREE.LineBasicMaterial;
   private dracoLoader: DRACOLoader | null = null;
   private disposed = false;
 
@@ -463,6 +680,13 @@ export class PlateauTilesManager {
     this.isTerrainReady = options?.isTerrainReady;
     this.onTilesChanged = options?.onTilesChanged;
     this.roadIndex = buildRoadSpatialIndex(route.samples, 0.55);
+    this.sharedEdgeMaterial = new THREE.LineBasicMaterial({
+      color: timeOfDay === 'night' ? 0x0f172a : 0x334155,
+      transparent: true,
+      opacity: timeOfDay === 'night' ? 0.45 : 0.34,
+      fog: true,
+      depthWrite: false,
+    });
 
     this.transformGroup.matrixAutoUpdate = false;
     this.updateTransformMatrix();
@@ -858,21 +1082,25 @@ export class PlateauTilesManager {
       }
     }
 
-    // 3. Strip any PLATEAU building intruding into the drivable carriageway (once per tile scene).
-    // sanitizeMeshRoadIntrusions already performs an O(1) broad-phase AABB vs road-bucket check.
+    // 3. Strip any PLATEAU building intruding into the drivable carriageway (once per tile scene),
+    //    then enhance untextured building meshes with per-_BATCHID facade/roof colors & edge outlines.
     if (!this.sanitizedScenes.has(modelScene)) {
       this.sanitizedScenes.add(modelScene);
-      let removedHere = 0;
+      const meshes: THREE.Mesh[] = [];
       modelScene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          removedHere += sanitizeMeshRoadIntrusions(
-            obj,
-            this.route.samples,
-            0.55,
-            this.roadIndex,
-          );
-        }
+        if (obj instanceof THREE.Mesh) meshes.push(obj);
       });
+      let removedHere = 0;
+      for (let i = 0; i < meshes.length; i++) {
+        const mesh = meshes[i];
+        removedHere += sanitizeMeshRoadIntrusions(
+          mesh,
+          this.route.samples,
+          0.55,
+          this.roadIndex,
+        );
+        enhanceUntexturedPlateauBuildingMesh(mesh, this.sharedEdgeMaterial);
+      }
       if (removedHere > 0) {
         this.sanitizedBuildingCount += removedHere;
       }
@@ -954,6 +1182,7 @@ export class PlateauTilesManager {
       }
     }
     this.tilesets.length = 0;
+    this.sharedEdgeMaterial.dispose();
     if (this.dracoLoader) {
       this.dracoLoader.dispose();
       this.dracoLoader = null;

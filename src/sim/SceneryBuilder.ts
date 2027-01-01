@@ -327,6 +327,13 @@ export class SceneryBuilder {
     const sun = new THREE.DirectionalLight(sunColor, sunIntensity);
     sun.position.copy(sunPos);
     scene.add(sun);
+
+    // Subtle opposite-azimuth sky bounce light so shaded building facades keep crisp 3D depth
+    if (timeOfDay !== 'night') {
+      const fill = new THREE.DirectionalLight(0xdbeafe, sunIntensity * 0.28);
+      fill.position.set(-sunPos.x * 0.85, Math.max(45, sunPos.y * 0.6), -sunPos.z * 0.85);
+      scene.add(fill);
+    }
   }
 
   private buildTerrain(
