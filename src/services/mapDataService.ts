@@ -28,7 +28,7 @@ import { enrichRouteWithRealElevation } from './elevationService';
 import { resolvePlateauDatasetsForRoute } from './plateauService';
 
 const FAVORITES_KEY = 'real_drive_sim_favorite_routes_v1';
-const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v9';
+const ROUTE_CACHE_KEY = 'real_drive_sim_osm_cache_v10';
 
 export interface GeocodeResult {
   label: string;
