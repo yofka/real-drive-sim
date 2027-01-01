@@ -424,6 +424,7 @@ export class PlateauTilesManager {
   private disposed = false;
 
   private camera: THREE.Camera | null = null;
+  private readonly streamingCamera = new THREE.PerspectiveCamera(64, 16 / 9, 0.15, 340);
   private webglRenderer: THREE.WebGLRenderer | null = null;
   private initialized = false;
   private plateauBuildingsActive = false;
@@ -533,17 +534,52 @@ export class PlateauTilesManager {
     return this.manualHeightOffset;
   }
 
+  private syncStreamingCamera(): void {
+    if (!this.camera) return;
+    this.camera.updateMatrixWorld();
+    const isUltra = this.settings.preset === 'plateau_ultra';
+    const targetFar = isUltra ? 420 : 340;
+    if (this.camera instanceof THREE.PerspectiveCamera) {
+      let projDirty = false;
+      if (this.streamingCamera.fov !== this.camera.fov) {
+        this.streamingCamera.fov = this.camera.fov;
+        projDirty = true;
+      }
+      if (this.streamingCamera.aspect !== this.camera.aspect) {
+        this.streamingCamera.aspect = this.camera.aspect;
+        projDirty = true;
+      }
+      if (this.streamingCamera.near !== this.camera.near) {
+        this.streamingCamera.near = this.camera.near;
+        projDirty = true;
+      }
+      const nextFar = Math.min(this.camera.far, targetFar);
+      if (this.streamingCamera.far !== nextFar) {
+        this.streamingCamera.far = nextFar;
+        projDirty = true;
+      }
+      if (projDirty) {
+        this.streamingCamera.updateProjectionMatrix();
+      }
+    }
+    this.streamingCamera.position.copy(this.camera.position);
+    this.streamingCamera.quaternion.copy(this.camera.quaternion);
+    this.streamingCamera.scale.copy(this.camera.scale);
+    this.streamingCamera.updateMatrixWorld(true);
+  }
+
   public onResize(): void {
     if (!this.camera || !this.webglRenderer) return;
+    this.syncStreamingCamera();
     for (const item of this.tilesets) {
-      item.renderer.setResolutionFromRenderer(this.camera, this.webglRenderer);
+      item.renderer.setResolutionFromRenderer(this.streamingCamera, this.webglRenderer);
     }
   }
 
   public update(focusXZ?: { x: number; z: number }): void {
     if (this.disposed || !this.initialized || !this.camera) return;
 
-    this.camera.updateMatrixWorld();
+    this.syncStreamingCamera();
     let bldgVisible = 0;
     let extraVisible = 0;
 
@@ -667,6 +703,8 @@ export class PlateauTilesManager {
     const maxCacheBytes = isUltra ? 260 * 1024 * 1024 : 165 * 1024 * 1024;
     let sharedLead: TilesRenderer | null = null;
 
+    this.syncStreamingCamera();
+
     for (const ref of selected) {
       const tr = new TilesRenderer(ref.tilesetUrl);
       tr.registerPlugin(
@@ -684,7 +722,6 @@ export class PlateauTilesManager {
       } else {
         tr.lruCache.maxBytesSize = maxCacheBytes;
         tr.lruCache.maxSize = isUltra ? 700 : 450;
-        // Boost download/parse concurrency so 5-level REPLACE trees (e.g. Yokohama 14102 L0->L4) refine rapidly
         const dlQueue = tr.downloadQueue as unknown as { maxJobsPerOrigin?: number };
         if (typeof dlQueue.maxJobsPerOrigin === 'number') {
           dlQueue.maxJobsPerOrigin = 16;
@@ -693,9 +730,13 @@ export class PlateauTilesManager {
         sharedLead = tr;
       }
 
-      tr.errorTarget = ref.featureType === 'bldg' ? (isUltra ? 6 : 10) : 14;
+      // Skip L0-L3 ancestor placeholders & out-of-frustum siblings: OSM 3D buildings already
+      // serve as our instant placeholder, so jumping straight to in-frustum L4 leaf tiles cuts
+      // downloads by ~80% and eliminates REPLACE all-children-loaded deadlocks (e.g. Yokohama 14102).
+      tr.loadAncestors = false;
       tr.loadSiblings = false;
-      tr.maxTilesProcessed = isUltra ? 32 : 22;
+      tr.errorTarget = ref.featureType === 'bldg' ? (isUltra ? 10 : 14) : 18;
+      tr.maxTilesProcessed = isUltra ? 32 : 24;
 
       const isDetailOnly = ref.featureType === 'frn' || ref.featureType === 'veg';
 
@@ -718,13 +759,13 @@ export class PlateauTilesManager {
         this.processVisibleBuildingTile(modelScene, geomErr);
       });
 
-      tr.addEventListener('load-error', () => {
-        // Silently tolerate individual tile network timeouts/404s
+      tr.addEventListener('load-error', (e) => {
+        console.warn('[PLATEAU] Tile load error:', (e as { url?: string })?.url);
       });
 
-      if (this.camera && this.webglRenderer) {
-        tr.setCamera(this.camera);
-        tr.setResolutionFromRenderer(this.camera, this.webglRenderer);
+      if (this.webglRenderer) {
+        tr.setCamera(this.streamingCamera);
+        tr.setResolutionFromRenderer(this.streamingCamera, this.webglRenderer);
       }
 
       this.transformGroup.add(tr.group);
