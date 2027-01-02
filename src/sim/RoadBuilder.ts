@@ -8,7 +8,12 @@ import type {
   RouteSample,
   SurroundingRoadWay,
 } from '../types/sim';
-import { headingFromDelta, normalizeAngle, rightFromHeading } from '../services/geoProjection';
+import {
+  headingFromDelta,
+  normalizeAngle,
+  rightFromHeading,
+  sampleRouteAtS,
+} from '../services/geoProjection';
 import { extractIntersections } from '../services/mapDataService';
 import type { SignalColor } from './TrafficAI';
 
@@ -315,6 +320,125 @@ export function computeIntersectionCrosswalks(
   }
 
   return placements;
+}
+
+function pointToSegDistSq2D(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  const t =
+    lenSq > 1e-6 ? Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq)) : 0;
+  const cx = ax + abx * t;
+  const cz = az + abz * t;
+  const dx = px - cx;
+  const dz = pz - cz;
+  return dx * dx + dz * dz;
+}
+
+/**
+ * Pure helper: returns true if world point `(wx, wz)` falls inside the drivable asphalt
+ * (+ curb safety margin `marginM`) of ANY ego route segment or surrounding OSM road way.
+ */
+export function isPointInsideAnyRoadAsphalt(
+  wx: number,
+  wz: number,
+  samples: RouteSample[],
+  surroundingRoads?: SurroundingRoadWay[],
+  marginM = 0.75,
+): boolean {
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    const clear = Math.max(a.roadWidth, b.roadWidth) * 0.5 + marginM;
+    if (
+      wx < Math.min(a.x, b.x) - clear ||
+      wx > Math.max(a.x, b.x) + clear ||
+      wz < Math.min(a.z, b.z) - clear ||
+      wz > Math.max(a.z, b.z) + clear
+    ) {
+      continue;
+    }
+    if (pointToSegDistSq2D(wx, wz, a.x, a.z, b.x, b.z) < clear * clear) {
+      return true;
+    }
+  }
+
+  if (surroundingRoads && surroundingRoads.length > 0) {
+    for (let wi = 0; wi < surroundingRoads.length; wi++) {
+      const way = surroundingRoads[wi];
+      const pts = way.points;
+      const clear = way.roadWidth * 0.5 + marginM;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        if (
+          wx < Math.min(a.x, b.x) - clear ||
+          wx > Math.max(a.x, b.x) + clear ||
+          wz < Math.min(a.z, b.z) - clear ||
+          wz > Math.max(a.z, b.z) + clear
+        ) {
+          continue;
+        }
+        if (pointToSegDistSq2D(wx, wz, a.x, a.z, b.x, b.z) < clear * clear) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Pure helper: resolves a guaranteed sidewalk-safe world XZ coordinate for a traffic signal pole.
+ * If `(candX, candZ)` falls inside ANY ego carriageway or surrounding road asphalt (such as on
+ * curved right-turn exits or dual-carriageway junctions), searches outward along the sidewalk
+ * normal `(pushX, pushZ)` and along the curb `(fwdX, fwdZ)` until clear of ALL curbs.
+ * Returns `null` if no safe sidewalk position exists within `maxShiftM`.
+ */
+export function resolveSafeSignalPolePosition(
+  candX: number,
+  candZ: number,
+  pushX: number,
+  pushZ: number,
+  fwdX: number,
+  fwdZ: number,
+  samples: RouteSample[],
+  surroundingRoads?: SurroundingRoadWay[],
+  marginM = 0.85,
+  maxShiftM = 11.0,
+): { x: number; z: number; lateralShift: number } | null {
+  if (!isPointInsideAnyRoadAsphalt(candX, candZ, samples, surroundingRoads, marginM)) {
+    return { x: candX, z: candZ, lateralShift: 0 };
+  }
+
+  const pushLen = Math.hypot(pushX, pushZ) || 1;
+  const px = pushX / pushLen;
+  const pz = pushZ / pushLen;
+  const fwdLen = Math.hypot(fwdX, fwdZ) || 1;
+  const fx = fwdX / fwdLen;
+  const fz = fwdZ / fwdLen;
+
+  const alongOffsets = [0, 2.0, -2.0, 4.0, -4.0, 6.0];
+  for (let shift = 0.6; shift <= maxShiftM + 1e-4; shift += 0.6) {
+    for (let ai = 0; ai < alongOffsets.length; ai++) {
+      const along = alongOffsets[ai];
+      const wx = candX + px * shift + fx * along;
+      const wz = candZ + pz * shift + fz * along;
+      if (!isPointInsideAnyRoadAsphalt(wx, wz, samples, surroundingRoads, marginM)) {
+        return { x: wx, z: wz, lateralShift: shift };
+      }
+    }
+  }
+
+  return null;
 }
 
 function makeCanvas(width: number, height: number): {
@@ -675,8 +799,15 @@ export class RoadBuilder {
         intersections,
       );
     }
-    const covered = this.buildIntersections(intersections, minS, maxS, isRain);
-    this.buildRoadsideFurniture(activeSamples, intersections);
+    const covered = this.buildIntersections(
+      intersections,
+      route.samples,
+      route.surroundingRoads,
+      minS,
+      maxS,
+      isRain,
+    );
+    this.buildRoadsideFurniture(activeSamples, intersections, route.samples, route.surroundingRoads);
     this.buildFeatures(route.features, activeSamples, minS, maxS, route.surroundingRoads, covered);
   }
 
@@ -1136,6 +1267,8 @@ export class RoadBuilder {
    */
   private buildIntersections(
     intersections: IntersectionCluster[],
+    allSamples: RouteSample[],
+    surroundingRoads: SurroundingRoadWay[] | undefined,
     minS: number,
     maxS: number,
     isRain: boolean,
@@ -1194,6 +1327,7 @@ export class RoadBuilder {
       },
     ) => {
       const g = new THREE.Group();
+      g.userData.__signalPole = true;
       g.position.set(opts.px, opts.py, opts.pz);
       g.rotation.y = -opts.facingHeading;
 
@@ -1448,19 +1582,59 @@ export class RoadBuilder {
       // 4. Full-arm crosswalks & stop lines outside corner fillets
       if (cluster.hasCrosswalk || cluster.hasSignal) {
         const crosswalks = computeIntersectionCrosswalks(cluster);
+        const totalLen = allSamples[allSamples.length - 1]?.s ?? 0;
         for (const cw of crosswalks) {
+          let cwX = cw.x;
+          let cwZ = cw.z;
+          let cwHdg = cw.heading;
+          let stopLine = cw.stopLine;
+
+          // On curved turns, snap ego_out / ego_in crosswalk onto the actual route sample centerline
+          // so the zebra stays centered across the real carriageway instead of drifting into the median.
+          if (
+            (cw.role === 'ego_out' || cw.role === 'ego_in') &&
+            allSamples.length >= 2 &&
+            !(cluster.dualExtraRight && cluster.dualExtraRight > 0.5 && cw.role === 'ego_in')
+          ) {
+            const distFromCenter = Math.hypot(cw.x, cw.z);
+            const targetS =
+              cw.role === 'ego_out'
+                ? Math.min(totalLen, cluster.s + distFromCenter)
+                : Math.max(0, cluster.s - distFromCenter);
+            const smp = sampleRouteAtS(allSamples, targetS);
+            const lx = smp.x - cluster.x;
+            const lz = smp.z - cluster.z;
+            if (Math.hypot(lx - cw.x, lz - cw.z) > 0.9) {
+              const outH = cw.role === 'ego_out' ? smp.heading : normalizeAngle(smp.heading + Math.PI);
+              cwX = lx;
+              cwZ = lz;
+              cwHdg = outH;
+              if (stopLine) {
+                const { ux, uz } = forwardFromHeading(outH);
+                const { rx, rz } = rightFromHeading(outH);
+                const stopOffset = cw.depth * 0.5 + 1.5;
+                const stopLat = smp.oneway ? 0 : smp.roadWidth * 0.25;
+                stopLine = {
+                  x: cwX + ux * stopOffset + rx * stopLat,
+                  z: cwZ + uz * stopOffset + rz * stopLat,
+                  width: smp.oneway ? smp.roadWidth * 0.92 : smp.roadWidth * 0.46,
+                };
+              }
+            }
+          }
+
           const repeatX = Math.max(1, Math.min(5, Math.round(cw.width / 4.2)));
           const zebra = new THREE.Mesh(new THREE.PlaneGeometry(cw.width, cw.depth), getZebraMat(repeatX));
           zebra.rotation.order = 'YXZ';
-          zebra.rotation.set(-Math.PI / 2, -cw.heading, 0);
-          zebra.position.set(cw.x, slopeAt(cw.x, cw.z) + 0.041, cw.z);
+          zebra.rotation.set(-Math.PI / 2, -cwHdg, 0);
+          zebra.position.set(cwX, slopeAt(cwX, cwZ) + 0.041, cwZ);
           ixGroup.add(zebra);
 
-          if (cw.stopLine) {
-            const stop = new THREE.Mesh(new THREE.PlaneGeometry(cw.stopLine.width, 0.42), whiteMat);
+          if (stopLine) {
+            const stop = new THREE.Mesh(new THREE.PlaneGeometry(stopLine.width, 0.42), whiteMat);
             stop.rotation.order = 'YXZ';
-            stop.rotation.set(-Math.PI / 2, -cw.heading, 0);
-            stop.position.set(cw.stopLine.x, slopeAt(cw.stopLine.x, cw.stopLine.z) + 0.041, cw.stopLine.z);
+            stop.rotation.set(-Math.PI / 2, -cwHdg, 0);
+            stop.position.set(stopLine.x, slopeAt(stopLine.x, stopLine.z) + 0.041, stopLine.z);
             ixGroup.add(stop);
           }
         }
@@ -1468,6 +1642,8 @@ export class RoadBuilder {
       }
 
       // 5. Japanese diagonal far-side multi-signals + right-turn arrow + pedestrian + cross-street + nameplate
+      //    Every single pole is verified against ALL ego & surrounding carriageways via resolveSafeSignalPolePosition
+      //    so NO pole can ever stand inside a drivable lane on curved turns or dual-carriageway exits!
       if (cluster.hasSignal && cluster.signalFeatureIndex !== undefined) {
         const sigIdx = cluster.signalFeatureIndex;
         signalFeatureIndices.add(sigIdx);
@@ -1477,6 +1653,55 @@ export class RoadBuilder {
         const egoW = egoInMetric?.arm.roadWidth ?? 8.0;
         const egoHalfW = egoW * 0.5;
         const dualExtra = cluster.dualExtraRight ?? 0;
+        const totalLen = allSamples[allSamples.length - 1]?.s ?? 0;
+
+        const placeSafeGantry = (
+          localCandX: number,
+          localCandZ: number,
+          pushX: number,
+          pushZ: number,
+          fwdX: number,
+          fwdZ: number,
+          gantryOpts: {
+            facingHeading: number;
+            armDir: 1 | -1;
+            baseArmLen: number;
+            role: 'ego' | 'cross';
+            withRightArrow?: boolean;
+            nameplate?: string;
+            withPedestrian?: { role: 'pedestrian' | 'pedestrian_cross'; yawOffset: number };
+          },
+        ) => {
+          const safe = resolveSafeSignalPolePosition(
+            cluster.x + localCandX,
+            cluster.z + localCandZ,
+            pushX,
+            pushZ,
+            fwdX,
+            fwdZ,
+            allSamples,
+            surroundingRoads,
+            0.85,
+            11.0,
+          );
+          if (!safe) return;
+          const lx = safe.x - cluster.x;
+          const lz = safe.z - cluster.z;
+          addVehicularGantry(ixGroup, {
+            px: lx,
+            py: slopeAt(lx, lz),
+            pz: lz,
+            facingHeading: gantryOpts.facingHeading,
+            armDir: gantryOpts.armDir,
+            armLen: Math.min(7.6, gantryOpts.baseArmLen + Math.min(2.2, safe.lateralShift * 0.4)),
+            featureIndex: sigIdx,
+            featureId: cluster.id,
+            role: gantryOpts.role,
+            withRightArrow: gantryOpts.withRightArrow,
+            nameplate: gantryOpts.nameplate,
+            withPedestrian: gantryOpts.withPedestrian,
+          });
+        };
 
         // Forward reach along ego approach axis (use straight-ahead arm if present, else plazaRadius)
         const straightArm = plazaData.armMetrics.find(
@@ -1487,15 +1712,10 @@ export class RoadBuilder {
         // 5a. Far-left main overhead vehicular signal + optional right-turn arrow + Japanese nameplate + pedestrian signal
         const flX = appU.ux * farDist - appR.rx * (egoHalfW + 1.25);
         const flZ = appU.uz * farDist - appR.rz * (egoHalfW + 1.25);
-        addVehicularGantry(ixGroup, {
-          px: flX,
-          py: slopeAt(flX, flZ),
-          pz: flZ,
+        placeSafeGantry(flX, flZ, -appR.rx, -appR.rz, appU.ux, appU.uz, {
           facingHeading: cluster.approachHeading,
           armDir: 1,
-          armLen: Math.min(7.2, Math.max(4.4, egoHalfW + 2.3)),
-          featureIndex: sigIdx,
-          featureId: cluster.id,
+          baseArmLen: Math.min(7.2, Math.max(4.4, egoHalfW + 2.3)),
           role: 'ego',
           withRightArrow: cluster.hasRightTurnArrow,
           nameplate: cluster.name,
@@ -1508,15 +1728,10 @@ export class RoadBuilder {
         if (isWideArterial) {
           const frX = appU.ux * farDist + appR.rx * (egoHalfW + dualExtra + 1.25);
           const frZ = appU.uz * farDist + appR.rz * (egoHalfW + dualExtra + 1.25);
-          addVehicularGantry(ixGroup, {
-            px: frX,
-            py: slopeAt(frX, frZ),
-            pz: frZ,
+          placeSafeGantry(frX, frZ, appR.rx, appR.rz, appU.ux, appU.uz, {
             facingHeading: cluster.approachHeading,
             armDir: -1,
-            armLen: Math.min(6.4, Math.max(4.2, egoHalfW + 1.6)),
-            featureIndex: sigIdx,
-            featureId: cluster.id,
+            baseArmLen: Math.min(6.4, Math.max(4.2, egoHalfW + 1.6)),
             role: 'ego',
             withRightArrow: cluster.hasRightTurnArrow,
             withPedestrian: { role: 'pedestrian_cross', yawOffset: -Math.PI / 2 },
@@ -1535,20 +1750,29 @@ export class RoadBuilder {
           .slice(0, 2);
 
         for (const cm of crossArms) {
-          const cu = forwardFromHeading(cm.arm.heading);
-          const cr = rightFromHeading(cm.arm.heading);
-          // Far-left corner for cross traffic exiting into arm `cm` sits strictly on its left sidewalk
-          const cx = cu.ux * (cm.reach + 1.35) - cr.rx * (cm.halfWL + 1.25);
-          const cz = cu.uz * (cm.reach + 1.35) - cr.rz * (cm.halfWL + 1.25);
-          addVehicularGantry(ixGroup, {
-            px: cx,
-            py: slopeAt(cx, cz),
-            pz: cz,
-            facingHeading: cm.arm.heading,
+          let armHeading = cm.arm.heading;
+          let cu = forwardFromHeading(armHeading);
+          let cr = rightFromHeading(armHeading);
+          let cx = cu.ux * (cm.reach + 1.35) - cr.rx * (cm.halfWL + 1.25);
+          let cz = cu.uz * (cm.reach + 1.35) - cr.rz * (cm.halfWL + 1.25);
+
+          // When this perpendicular arm IS our curved `ego_out` exit carriageway (e.g. turning onto
+          // Shin-Yokohama Dori at Izumicho), anchor directly to the actual exit RouteSample left curb
+          // so the pole stands squarely on the left sidewalk instead of inside the curved 2-lane exit!
+          if (cm.arm.role === 'ego_out' && allSamples.length >= 2) {
+            const exitS = Math.min(totalLen, cluster.s + cm.reach + 1.6);
+            const exitSmp = sampleRouteAtS(allSamples, exitS);
+            armHeading = exitSmp.heading;
+            cu = forwardFromHeading(armHeading);
+            cr = rightFromHeading(armHeading);
+            cx = exitSmp.x - cluster.x - cr.rx * (exitSmp.roadWidth * 0.5 + 1.25);
+            cz = exitSmp.z - cluster.z - cr.rz * (exitSmp.roadWidth * 0.5 + 1.25);
+          }
+
+          placeSafeGantry(cx, cz, -cr.rx, -cr.rz, cu.ux, cu.uz, {
+            facingHeading: armHeading,
             armDir: 1,
-            armLen: Math.min(6.0, Math.max(3.8, cm.arm.roadWidth * 0.5 + 1.7)),
-            featureIndex: sigIdx,
-            featureId: cluster.id,
+            baseArmLen: Math.min(6.0, Math.max(3.8, cm.arm.roadWidth * 0.5 + 1.7)),
             role: 'cross',
             withPedestrian: { role: 'pedestrian_cross', yawOffset: 0 },
           });
@@ -1564,6 +1788,8 @@ export class RoadBuilder {
   private buildRoadsideFurniture(
     samples: RouteSample[],
     intersections?: IntersectionCluster[],
+    allSamples?: RouteSample[],
+    surroundingRoads?: SurroundingRoadWay[],
   ): void {
     // Utility poles (電柱) every ~34m for strong Japanese street feel & speed cue
     const poleGeo = new THREE.CylinderGeometry(0.11, 0.15, 7.6, 8);
@@ -1595,9 +1821,19 @@ export class RoadBuilder {
         const side = poleIdx % 2 === 0 ? -1 : 1;
         const { rx, rz } = rightFromHeading(smp.heading);
         const offset = smp.roadWidth / 2 + (smp.hasSidewalk ? 1.85 : 0.55);
+        const wx = smp.x + rx * side * offset;
+        const wz = smp.z + rz * side * offset;
+
+        // Skip utility pole if it would fall inside an opposite carriageway or cross street
+        if (
+          allSamples &&
+          isPointInsideAnyRoadAsphalt(wx, wz, allSamples, surroundingRoads, 0.45)
+        ) {
+          continue;
+        }
 
         const poleGroup = new THREE.Group();
-        poleGroup.position.set(smp.x + rx * side * offset, smp.y ?? 0, smp.z + rz * side * offset);
+        poleGroup.position.set(wx, smp.y ?? 0, wz);
         poleGroup.rotation.y = -smp.heading;
 
         const pole = new THREE.Mesh(poleGeo, poleMat);
