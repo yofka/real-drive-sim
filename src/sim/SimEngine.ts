@@ -1,15 +1,16 @@
 import * as THREE from 'three';
-import type {
-  CameraViewMode,
-  ControlInputState,
-  DriveSessionSummary,
-  DrivingIncident,
-  GearPosition,
-  RouteData,
-  RouteFeature,
-  SimulationConfig,
-  VehicleState,
-  WheelCalibration,
+import {
+  DEFAULT_SCENERY_SETTINGS,
+  type CameraViewMode,
+  type ControlInputState,
+  type DriveSessionSummary,
+  type DrivingIncident,
+  type GearPosition,
+  type RouteData,
+  type RouteFeature,
+  type SimulationConfig,
+  type VehicleState,
+  type WheelCalibration,
 } from '../types/sim';
 import { sampleRouteAtS } from '../services/geoProjection';
 import { AIInstructor, type CoachMessage } from './AIInstructor';
@@ -19,10 +20,19 @@ import { SpeechService, loadTtsSettings } from './SpeechService';
 import { SoundEffects } from './SoundEffects';
 import { CockpitAndMirrors, type MirrorSlotRects } from './CockpitAndMirrors';
 import { InputManager, type InputAction } from './InputManager';
+import {
+  DETAIL_ONLY_LAYER,
+  PlateauTilesManager,
+  type PlateauStatusSnapshot,
+} from './PlateauTilesManager';
 import { ReplayRecorder } from './ReplayRecorder';
 import { RoadBuilder } from './RoadBuilder';
 import { RuleEngine, type StopSignStatus } from './RuleEngine';
-import { SceneryBuilder } from './SceneryBuilder';
+import { SceneryBuilder, type TerrainStatusSnapshot } from './SceneryBuilder';
+import {
+  runSceneIntegrityAudit,
+  type SceneIntegrityReport,
+} from './SceneIntegrityAuditor';
 import {
   computeSpatialClearance,
   type SpatialClearanceTelemetry,
@@ -62,6 +72,9 @@ export interface HudSnapshot {
   needsLights: boolean;
   needsWipers: boolean;
   paused: boolean;
+  plateauStatus: PlateauStatusSnapshot;
+  terrainStatus: TerrainStatusSnapshot;
+  sceneAudit: SceneIntegrityReport | null;
 }
 
 export interface SimCallbacks {
@@ -89,6 +102,7 @@ export class SimEngine {
   private camera: THREE.PerspectiveCamera;
   private roadBuilder: RoadBuilder;
   private sceneryBuilder: SceneryBuilder;
+  private plateauManager: PlateauTilesManager;
   private cockpit: CockpitAndMirrors;
   private inputManager: InputManager;
   private physics: VehiclePhysics;
@@ -100,6 +114,8 @@ export class SimEngine {
   private carNav: CarNavVoice;
   private soundEffects = new SoundEffects();
   private latestNavGuidance: CarNavGuidance;
+  private latestSceneAudit: SceneIntegrityReport | null = null;
+  private auditTimer: number | null = null;
 
   private agentVisuals = new Map<string, AgentVisual>();
   private viewMode: CameraViewMode = 'cockpit';
@@ -140,11 +156,15 @@ export class SimEngine {
       64,
       (container.clientWidth || 1280) / (container.clientHeight || 720),
       0.15,
-      450,
+      560,
     );
+    // Main camera renders both layer 0 and detail layer 1 (PLATEAU frn/veg),
+    // while rear-view mirror cameras in CockpitAndMirrors only render layer 0 to save 30-40% GPU cost!
+    this.camera.layers.enable(DETAIL_ONLY_LAYER);
 
-    // 2. Build 3D World
+    // 2. Build 3D World (Scenery + PLATEAU 3D Tiles + Road)
     const isRain = config.weather === 'rain';
+    const scenerySettings = config.scenery ?? DEFAULT_SCENERY_SETTINGS;
     this.sceneryBuilder = new SceneryBuilder(
       this.scene,
       route,
@@ -152,8 +172,25 @@ export class SimEngine {
       config.segmentEndS,
       config.timeOfDay,
       config.weather,
+      scenerySettings,
+      () => {
+        this.plateauManager.onTerrainReady();
+        this.scheduleSceneAudit();
+      },
     );
     this.scene.add(this.sceneryBuilder.group);
+
+    this.plateauManager = new PlateauTilesManager(route, scenerySettings, config.timeOfDay, {
+      onBuildingsVisibleChange: (hasPlateauBuildings) => {
+        this.sceneryBuilder.setOsmBuildingsVisible(!hasPlateauBuildings);
+        this.scheduleSceneAudit();
+      },
+      sampleTerrainHeight: (x, z) => this.sceneryBuilder.sampleTerrainHeightAt(x, z),
+      isTerrainReady: () => this.sceneryBuilder.isTerrainReady(),
+      onTilesChanged: () => this.scheduleSceneAudit(),
+    });
+    this.scene.add(this.plateauManager.group);
+    this.plateauManager.start(this.camera, this.renderer);
 
     this.roadBuilder = new RoadBuilder(route, config.segmentStartS, config.segmentEndS, isRain);
     this.scene.add(this.roadBuilder.group);
@@ -203,6 +240,7 @@ export class SimEngine {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
+      this.plateauManager.onResize();
     });
     this.resizeObserver.observe(container);
 
@@ -224,6 +262,7 @@ export class SimEngine {
       );
     }
 
+    this.scheduleSceneAudit();
     this.lastFrameTime = performance.now();
     this.loop(this.lastFrameTime);
   }
@@ -380,9 +419,13 @@ export class SimEngine {
     if (!this.paused) {
       this.simTimeSec += dt;
 
-      // 1. Physics & corridor check
+      // 1. Physics & corridor check (intersection & real surrounding-road aware)
       this.physics.step(dt, input, this.route.samples);
-      const hitBoundary = this.physics.constrainToCorridor(this.route.samples);
+      const hitBoundary = this.physics.constrainToCorridor(
+        this.route.samples,
+        this.route.surroundingRoads,
+        this.route.features,
+      );
 
       // 2. Traffic & Signals
       this.traffic.step(dt, this.simTimeSec, this.physics.state);
@@ -427,6 +470,9 @@ export class SimEngine {
       this.config.autoCameraLookOnSteer,
       { zoom: this.cockpitZoom, glanceLeft: this.mirrorGlanceLeft, peekSignal: this.peekSignal },
     );
+
+    // Stream & refine PLATEAU 3D Tiles around current camera/vehicle viewpoint
+    this.plateauManager.update({ x: this.physics.state.x, z: this.physics.state.z });
 
     // Render Main Viewport + 3 Live Rear-View Mirrors
     if (this.callbacks.onNaviDock || this.callbacks.onWheelAnchor) {
@@ -495,9 +541,55 @@ export class SimEngine {
           this.config.weather === 'rain',
         needsWipers: this.config.weather === 'rain',
         paused: this.paused,
+        plateauStatus: this.plateauManager.getStatus(),
+        terrainStatus: this.sceneryBuilder.getTerrainStatus(),
+        sceneAudit: this.latestSceneAudit,
       });
     }
   };
+
+  public adjustPlateauHeightOffset(deltaMeters: number): number {
+    return this.plateauManager.adjustManualHeightOffset(deltaMeters);
+  }
+
+  public retryPlateau(): void {
+    this.plateauManager.retry();
+  }
+
+  private scheduleSceneAudit(): void {
+    if (this.finished) return;
+    if (this.auditTimer !== null) {
+      window.clearTimeout(this.auditTimer);
+    }
+    this.auditTimer = window.setTimeout(() => {
+      this.auditTimer = null;
+      if (!this.finished) {
+        this.runSceneAuditNow();
+      }
+    }, 550);
+  }
+
+  public runSceneAuditNow(): SceneIntegrityReport {
+    const report = runSceneIntegrityAudit({
+      samples: this.route.samples,
+      surroundingRoads: this.route.surroundingRoads,
+      sampleTerrainHeight: (x, z) => this.sceneryBuilder.sampleTerrainHeightAt(x, z),
+      buildingRoots: [
+        this.sceneryBuilder.getOsmBuildingsGroup(),
+        this.sceneryBuilder.getOsmStructuresGroup(),
+        ...this.plateauManager.getBuildingGroups(),
+      ],
+      sanitizedPlateauBuildings: this.plateauManager.getStatus().sanitizedBuildingCount,
+      focusXZ: { x: this.physics.state.x, z: this.physics.state.z },
+    });
+    this.latestSceneAudit = report;
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as Record<string, unknown>;
+      w.__REAL_DRIVE_SIM_AUDIT__ = report;
+      w.__REAL_DRIVE_SIM_RUN_AUDIT__ = () => this.runSceneAuditNow();
+    }
+    return report;
+  }
 
   private syncAgentMeshes(): void {
     const activeIds = new Set<string>();
@@ -546,12 +638,18 @@ export class SimEngine {
 
   public dispose(): void {
     this.finished = true;
+    if (this.auditTimer !== null) {
+      window.clearTimeout(this.auditTimer);
+      this.auditTimer = null;
+    }
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     this.inputManager.detach();
     this.instructor.stop();
     this.speechService.dispose();
     this.soundEffects.dispose();
+    this.plateauManager.dispose();
+    this.sceneryBuilder.dispose();
     this.cockpit.dispose();
     this.renderer.dispose();
     this.container.innerHTML = '';

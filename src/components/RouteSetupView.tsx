@@ -17,11 +17,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  DEFAULT_SCENERY_SETTINGS,
   DEFAULT_TTS_SETTINGS,
   VEHICLE_SPECS,
   type GeoPoint,
   type RouteData,
   type SavedFavoriteRoute,
+  type SceneryPreset,
   type SimulationConfig,
   type TimeOfDay,
   type VehicleClassId,
@@ -810,6 +812,82 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
             </button>
           </div>
 
+          {/* 3D Scenery: PLATEAU 3D Tiles, OSM Detailed Buildings/Structures & GSI DEM Terrain */}
+          <div className="section-block">
+            <h2 className="section-heading">3D街並み・立体地形（PLATEAU / OSM）</h2>
+            <p className="section-hint">
+              実ルートでは国土交通省 PLATEAU の3D都市モデルと国土地理院 5m/10m 標高地形＋空中写真、OSM の屋根・橋梁・鉄道・街路樹を組み合わせて描画します。
+            </p>
+            {(() => {
+              const sc = config.scenery ?? DEFAULT_SCENERY_SETTINGS;
+              const updateScenery = (patch: Partial<typeof sc>) =>
+                onChangeConfig({ ...config, scenery: { ...sc, ...patch } });
+              const isPlateau =
+                sc.preset === 'plateau_standard' || sc.preset === 'plateau_ultra';
+              return (
+                <>
+                  <div className="choice-grid two-col">
+                    {(
+                      [
+                        ['plateau_standard', '標準・PLATEAU (推奨)', 'LOD2 屋根・テクスチャ＋橋梁'],
+                        ['plateau_ultra', '最高品質・PLATEAU', 'LOD3＋都市設備・植生'],
+                        ['osm_detailed', 'OSM高精細（軽快）', 'OSM屋根・構造物＋3D地形'],
+                        ['lightweight', '最軽量', 'シンプル表示・低負荷'],
+                      ] as Array<[SceneryPreset, string, string]>
+                    ).map(([preset, title, sub]) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className={`choice-card ${sc.preset === preset ? 'selected' : ''}`}
+                        onClick={() => updateScenery({ preset })}
+                      >
+                        <span className="choice-title">{title}</span>
+                        <span className="choice-sub">{sub}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {isPlateau && (
+                    <>
+                      <label className="toggle-row">
+                        <span>
+                          PLATEAU {sc.preset === 'plateau_ultra' ? '橋梁・都市設備・植生' : '橋梁モデル'}
+                          も整備エリアで自動表示
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={sc.enablePlateauStructures}
+                          onChange={(e) =>
+                            updateScenery({ enablePlateauStructures: e.target.checked })
+                          }
+                        />
+                      </label>
+                      <label className="toggle-row">
+                        <span>PLATEAU 建物の実写テクスチャを表示（OFFで軽量化）</span>
+                        <input
+                          type="checkbox"
+                          checked={sc.plateauTexture}
+                          onChange={(e) => updateScenery({ plateauTexture: e.target.checked })}
+                        />
+                      </label>
+                    </>
+                  )}
+
+                  {sc.preset !== 'lightweight' && (
+                    <label className="toggle-row">
+                      <span>国土地理院 3D立体地形（5m/10m標高）＋空中写真ドレープ</span>
+                      <input
+                        type="checkbox"
+                        checked={sc.enableDemTerrain}
+                        onChange={(e) => updateScenery({ enableDemTerrain: e.target.checked })}
+                      />
+                    </label>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+
           <IrodoriTtsSettingsPanel
             settings={config.ttsSettings ?? DEFAULT_TTS_SETTINGS}
             onChange={(ttsSettings) => onChangeConfig({ ...config, ttsSettings })}
@@ -876,6 +954,21 @@ export const RouteSetupView: React.FC<RouteSetupViewProps> = ({
               </div>
             </div>
             <div className="stat-chips">
+              {route.source === 'osm' && (
+                <span
+                  className="stat-chip"
+                  style={
+                    route.plateauDatasets && route.plateauDatasets.length > 0
+                      ? { background: '#e0f2fe', color: '#0369a1', border: '1px solid #7dd3fc' }
+                      : undefined
+                  }
+                  title="国土交通省 PLATEAU 3D都市モデルの対応状況"
+                >
+                  {route.plateauDatasets && route.plateauDatasets.length > 0
+                    ? `PLATEAU 3D対応 (${Array.from(new Set(route.plateauDatasets.map((d) => d.featureType))).join('/')})`
+                    : 'OSM高精細＋GSI 3D地形'}
+                </span>
+              )}
               {(() => {
                 const segSamples = route.samples.filter(
                   (s) => s.s >= config.segmentStartS && s.s <= config.segmentEndS,

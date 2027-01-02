@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Gamepad2, Sliders } from 'lucide-react';
-import type {
-  DriveSessionSummary,
-  RouteData,
-  SimulationConfig,
-  WheelCalibration,
+import {
+  DEFAULT_SCENERY_SETTINGS,
+  type DriveSessionSummary,
+  type RouteData,
+  type ScenerySettings,
+  type SimulationConfig,
+  type WheelCalibration,
 } from './types/sim';
 import { buildPresetCommuteRoute } from './services/presetRoutes';
 import { loadWheelCalibration } from './sim/InputManager';
@@ -15,6 +17,19 @@ import { RouteSetupView } from './components/RouteSetupView';
 import { WheelCalibrationModal } from './components/WheelCalibrationModal';
 
 type AppScreen = 'setup' | 'driving' | 'debrief';
+
+const SCENERY_SETTINGS_KEY = 'real_drive_sim_scenery_v1';
+
+function loadScenerySettings(): ScenerySettings {
+  try {
+    const raw = localStorage.getItem(SCENERY_SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_SCENERY_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<ScenerySettings>;
+    return { ...DEFAULT_SCENERY_SETTINGS, ...parsed };
+  } catch {
+    return { ...DEFAULT_SCENERY_SETTINGS };
+  }
+}
 
 export const App: React.FC = () => {
   const [route, setRoute] = useState<RouteData>(() => buildPresetCommuteRoute());
@@ -36,6 +51,7 @@ export const App: React.FC = () => {
       naviVoiceEnabled: true,
       naviHeadingUp: true,
       ttsSettings: loadTtsSettings(),
+      scenery: loadScenerySettings(),
       autoCameraLookOnSteer: false,
       segmentStartS: firstChapter?.startS ?? 0,
       segmentEndS: firstChapter?.endS ?? initialRoute.totalLengthMeters,
@@ -55,6 +71,16 @@ export const App: React.FC = () => {
       saveTtsSettings(config.ttsSettings);
     }
   }, [config.ttsSettings]);
+
+  useEffect(() => {
+    if (config.scenery) {
+      try {
+        localStorage.setItem(SCENERY_SETTINGS_KEY, JSON.stringify(config.scenery));
+      } catch {
+        // Ignore storage quota error
+      }
+    }
+  }, [config.scenery]);
 
   // Monitor gamepad / steering wheel connection status for top nav badge
   useEffect(() => {

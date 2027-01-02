@@ -590,21 +590,129 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             </button>
           </div>
         </div>
-      </div>
 
-      {/* Real-Time Violation / Warning / Praise Toasts (City Car Driving style) */}
-      <div className="toast-stack">
-        {toasts.map(({ id, incident }) => (
-          <div key={id} className={`rule-toast ${incident.severity}`}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '0.84rem' }}>
-              <span>{incident.title}</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>
-                {incident.scoreDelta > 0 ? `+${incident.scoreDelta}` : incident.scoreDelta}点
-              </span>
+        {/* PLATEAU 3D City Model, GSI Terrain & Scene Integrity Status Pill */}
+        {(hud?.plateauStatus?.enabled ||
+          hud?.terrainStatus?.hasDem ||
+          hud?.terrainStatus?.hasOrtho ||
+          (typeof window !== 'undefined' &&
+            new URLSearchParams(window.location.search).get('audit') === '1') ||
+          (hud?.sceneAudit && !hud.sceneAudit.passed)) && (
+          <div
+            className="plateau-status-pill"
+            style={{
+              padding: '5px 9px',
+              borderRadius: 10,
+              background: 'rgba(15, 23, 34, 0.78)',
+              border: '1px solid rgba(148, 163, 184, 0.24)',
+              color: '#e2e8f0',
+              fontSize: '0.68rem',
+              lineHeight: 1.35,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              backdropFilter: 'blur(6px)',
+            }}
+          >
+            {hud?.plateauStatus?.enabled && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>
+                  {hud.plateauStatus.state === 'active'
+                    ? hud.plateauStatus.usingOsmFallback
+                      ? `PLATEAU 詳細読込中 (OSM補完中・${hud.plateauStatus.activeBuildingTiles}タイル)`
+                      : `PLATEAU 3D表示中 (${hud.plateauStatus.activeBuildingTiles + hud.plateauStatus.activeExtraTiles}タイル${
+                          hud.plateauStatus.sanitizedBuildingCount > 0
+                            ? `・路上除去${hud.plateauStatus.sanitizedBuildingCount}棟`
+                            : ''
+                        })`
+                    : hud.plateauStatus.state === 'loading'
+                      ? 'PLATEAU 3D読込中…'
+                      : `OSM高精細フォールバック${
+                          hud.plateauStatus.unavailableReason
+                            ? ` (${hud.plateauStatus.unavailableReason})`
+                            : ''
+                        }`}
+                </span>
+                {hud.plateauStatus.state === 'active' && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <button
+                      type="button"
+                      className="switch-btn"
+                      style={{ padding: '1px 5px', fontSize: '0.64rem' }}
+                      onClick={() => engineRef.current?.adjustPlateauHeightOffset(0.5)}
+                      title="PLATEAU建物の高さを +0.5m 調整"
+                    >
+                      ▲
+                    </button>
+                    <button
+                      type="button"
+                      className="switch-btn"
+                      style={{ padding: '1px 5px', fontSize: '0.64rem' }}
+                      onClick={() => engineRef.current?.adjustPlateauHeightOffset(-0.5)}
+                      title="PLATEAU建物の高さを -0.5m 調整"
+                    >
+                      ▼
+                    </button>
+                  </span>
+                )}
+                {hud.plateauStatus.state === 'unavailable' && (
+                  <button
+                    type="button"
+                    className="switch-btn"
+                    style={{ padding: '1px 6px', fontSize: '0.64rem' }}
+                    onClick={() => engineRef.current?.retryPlateau()}
+                    title="PLATEAU 3D都市モデルの読込を再試行"
+                  >
+                    再読込
+                  </button>
+                )}
+              </div>
+            )}
+            {hud?.sceneAudit &&
+              ((typeof window !== 'undefined' &&
+                new URLSearchParams(window.location.search).get('audit') === '1') ||
+                !hud.sceneAudit.passed) && (
+                <div
+                  data-testid="scene-audit-badge"
+                  data-audit-json={JSON.stringify(hud.sceneAudit)}
+                  style={{
+                    color: hud.sceneAudit.passed ? '#4ade80' : '#fbbf24',
+                    fontSize: '0.64rem',
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                >
+                  {hud.sceneAudit.passed
+                    ? `3D整合性OK (地形被さり0 / 車道侵入0 / 宙浮き0/${hud.sceneAudit.checkedBuildingCount})`
+                    : `3D検知: ${hud.sceneAudit.warnings.join(' / ')}`}
+                </div>
+              )}
+            <div style={{ color: '#94a3b8', fontSize: '0.62rem' }}>
+              {[
+                hud?.plateauStatus?.state === 'active' ? '3D都市モデル: Project PLATEAU (国土交通省)' : null,
+                hud?.terrainStatus?.hasDem || hud?.terrainStatus?.hasOrtho ? '地形・空中写真: 国土地理院' : null,
+              ]
+                .filter(Boolean)
+                .join(' / ')}
             </div>
-            <div style={{ fontSize: '0.76rem', opacity: 0.94 }}>{incident.detail}</div>
           </div>
-        ))}
+        )}
+
+        {/* Real-Time Violation / Warning / Praise Toasts (stacked below status pill so they never overlap) */}
+        {toasts.length > 0 && (
+          <div className="toast-stack">
+            {toasts.map(({ id, incident }) => (
+              <div key={id} className={`rule-toast ${incident.severity}`}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '0.84rem' }}>
+                  <span>{incident.title}</span>
+                  <span style={{ fontFamily: 'var(--font-mono)' }}>
+                    {incident.scoreDelta > 0 ? `+${incident.scoreDelta}` : incident.scoreDelta}点
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.76rem', opacity: 0.94 }}>{incident.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Stop Sign Live Check Assist */}

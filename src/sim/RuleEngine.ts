@@ -271,6 +271,7 @@ export class RuleEngine {
         Math.abs(a.s - vehicle.s) < 26,
     );
     if (
+      !sample.oneway &&
       sample.yellowCenterLine &&
       vehicle.d > 0.35 &&
       !nearbyObstacle &&
@@ -434,6 +435,15 @@ export class RuleEngine {
 
       // 6a. Direct collision or extreme near-miss
       if (longGap < 0.15 && latGap < 0.12 && this.canFire(`hit_${agent.id}`, simTimeSec, 5)) {
+        // Never unfairly blame the player when a faster AI vehicle hits a stopped/slowing/turning player from behind
+        const isRearEndedByAi =
+          (agent.kind === 'rear_car' || agent.kind === 'lead_car') &&
+          ds < -1.0 &&
+          agent.speed > Math.max(0, vehicle.speed) + 0.4 &&
+          (speedKmh < 18 || vehicle.blinker !== 'none');
+        if (isRearEndedByAi) {
+          continue;
+        }
         const label =
           agent.kind === 'cyclist'
             ? '自転車'
@@ -497,8 +507,9 @@ export class RuleEngine {
         }
       }
 
-      // 6c. Lateral clearance passing cyclist or shoulder pedestrian
+      // 6c. Lateral clearance passing cyclist or shoulder pedestrian (same roadway only, not across a median)
       if (
+        !agent.onSeparatedOpposite &&
         (agent.kind === 'cyclist' || agent.kind === 'pedestrian' || agent.kind === 'student') &&
         Math.abs(ds) < 2.2 &&
         !this.evaluatedAgents.has(`pass_${agent.id}`)

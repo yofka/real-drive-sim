@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { SimulationConfig, TrafficAgent, VehicleState } from '../../types/sim';
 import { buildDrillNarrowRoute } from '../../services/presetRoutes';
 import { ReplayRecorder } from '../ReplayRecorder';
-import { TrafficSimulation } from '../TrafficAI';
+import {
+  TrafficSimulation,
+  computeOncomingLaneD,
+  computeParkedVehicleD,
+  findOppositeCarriagewayAtS,
+} from '../TrafficAI';
 
 const TEST_CONFIG: SimulationConfig = {
   vehicleClass: 'compact',
@@ -417,4 +422,371 @@ describe('TrafficAI & ReplayRecorder', () => {
     expect(rear.state).toBe('yielding');
     expect(rear.speed).toBeLessThan(6.0);
   });
+
+  it('suppresses oncoming cars and spreads same-direction cars across all lanes on oneway=true carriageways', () => {
+    const onewayRoute = {
+      ...route,
+      samples: route.samples.map((s) => ({
+        ...s,
+        oneway: true,
+        lanes: 3,
+        roadWidth: 10.5,
+        yellowCenterLine: false,
+      })),
+    };
+    const traffic = new TrafficSimulation(onewayRoute, {
+      ...TEST_CONFIG,
+      trafficDensity: 100,
+    });
+
+    // Pre-seed an oncoming car to verify it is immediately cleared on oneway sections
+    traffic.agents.push({
+      id: 'legacy_oncoming',
+      kind: 'oncoming_car',
+      x: 0,
+      z: 0,
+      heading: Math.PI,
+      s: 220,
+      d: 2.0,
+      speed: 10,
+      targetSpeed: 10,
+      width: 1.75,
+      length: 4.3,
+      height: 1.5,
+      color: '#475569',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    });
+
+    const observedSameDirD: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      const t = i * 0.05;
+      traffic.step(0.05, t, makePlayer(100 + i * 0.6, -3.5, 12.0));
+      expect(traffic.agents.some((a) => a.kind === 'oncoming_car')).toBe(false);
+      for (const a of traffic.agents) {
+        if (a.kind === 'lead_car' || a.kind === 'rear_car') {
+          observedSameDirD.push(a.d);
+        }
+      }
+    }
+
+    // Should have spawned same-direction vehicles using the right side (d > 0) of the 3-lane oneway carriageway
+    expect(observedSameDirD.length).toBeGreaterThan(0);
+    expect(observedSameDirD.some((d) => d > 0.5)).toBe(true);
+  });
+
+  it('places oncoming cars & cyclists on the separated opposite carriageway across the median—never on ego oneway lanes', () => {
+    const samples = Array.from({ length: 120 }, (_, idx) => {
+      const s = idx * 5;
+      return {
+        s,
+        lat: 35.475 + idx * 0.000045,
+        lng: 139.622,
+        x: 0,
+        y: 0,
+        z: -s,
+        heading: 0,
+        grade: 0,
+        roadWidth: 10.5,
+        lanes: 3,
+        oneway: true,
+        speedLimit: 50,
+        category: 'arterial' as const,
+        yellowCenterLine: false,
+        hasSidewalk: true,
+        curvature: 0,
+      };
+    });
+
+    const dualRoute = {
+      ...route,
+      totalLengthMeters: 595,
+      samples,
+      features: [],
+      surroundingRoads: [
+        {
+          id: 'opp_shin_yokohama',
+          points: [
+            { x: 14.5, y: 0, z: 10 },
+            { x: 14.5, y: 0, z: -610 },
+          ],
+          roadWidth: 10.5,
+          lanes: 3,
+          oneway: true,
+          category: 'arterial' as const,
+          yellowCenterLine: false,
+          hasSidewalk: true,
+          isOppositeCarriageway: true,
+        },
+      ],
+    };
+
+    const oppInfo = findOppositeCarriagewayAtS(dualRoute.samples, dualRoute.surroundingRoads, 150);
+    expect(oppInfo).not.toBeNull();
+    expect(oppInfo!.centerD).toBeCloseTo(14.5, 1);
+    expect(oppInfo!.lanes).toBe(3);
+
+    const traffic = new TrafficSimulation(dualRoute, {
+      ...TEST_CONFIG,
+      trafficDensity: 100,
+      pedestrianCyclistDensity: 100,
+      hazardFrequency: 80,
+      segmentStartS: 0,
+      segmentEndS: 595,
+    });
+
+    let sawSeparatedOncomingCar = false;
+    const halfRoad = 5.25;
+    for (let i = 0; i < 320; i++) {
+      const t = i * 0.05;
+      traffic.step(0.05, t, makePlayer(50 + i * 0.8, -3.5, 12.0));
+      for (const a of traffic.agents) {
+        if (a.kind === 'oncoming_car') {
+          // Oncoming cars MUST be across the central median inside the opposite carriageway [9.25, 19.75]
+          expect(a.onSeparatedOpposite).toBe(true);
+          expect(a.d).toBeGreaterThan(halfRoad + 2.5);
+          expect(a.d).toBeLessThan(20.0);
+          sawSeparatedOncomingCar = true;
+        }
+        if (a.kind === 'cyclist' && (a.crossDirection ?? 1) < 0) {
+          // Opposite-direction cyclists MUST ride on the outer curb of the opposite carriageway (~19.1m), NEVER our median!
+          expect(a.onSeparatedOpposite).toBe(true);
+          expect(a.d).toBeGreaterThan(halfRoad + 6.0);
+        }
+        if (a.kind === 'parked_car' || a.kind === 'parked_truck') {
+          // Parked vehicles on oneway=true MUST sit on the left curb (d < -3m), NEVER backwards along the central median!
+          expect(a.d).toBeLessThan(-3.0);
+        }
+      }
+    }
+
+    expect(sawSeparatedOncomingCar).toBe(true);
+  });
+
+  it('aligns oncoming lanes and curb-tucked parked cars accurately on undivided 4-lane 2-way roads', () => {
+    const fourLaneSample = {
+      ...route.samples[0],
+      oneway: false,
+      lanes: 4,
+      roadWidth: 13.0, // halfRoad = 6.5m -> two 3.25m lanes per direction
+    };
+    expect(computeOncomingLaneD(fourLaneSample, null, 0)).toBeCloseTo(4.875, 2); // outer oncoming lane center
+    expect(computeOncomingLaneD(fourLaneSample, null, 1)).toBeCloseTo(1.625, 2); // inner oncoming lane center
+    // Left parked car (width 1.62m) tucks cleanly at left curb (~-5.47m), not middle lane!
+    expect(computeParkedVehicleD(6.5, 1.62, -1)).toBeCloseTo(-5.47, 1);
+  });
+
+  it('prevents same-lane and adjacent-lane rear/lead cars from overtaking or colliding with a player slowing/stopping at a turn', () => {
+    const turnRoute = {
+      ...route,
+      samples: route.samples.map((s) => ({
+        ...s,
+        oneway: true,
+        lanes: 3,
+        roadWidth: 10.5,
+      })),
+      features: [
+        {
+          id: 'turn_izumi',
+          kind: 'turn_right' as const,
+          s: 160,
+          lat: 35.475,
+          lng: 139.622,
+          x: 0,
+          y: 0,
+          z: -160,
+          heading: 0,
+          grade: 0,
+          label: '泉町を右折',
+        },
+      ],
+    };
+    const traffic = new TrafficSimulation(turnRoute, TEST_CONFIG);
+
+    const sameLaneRear: TrafficAgent = {
+      id: 'rear_same',
+      kind: 'rear_car',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 132,
+      d: 3.5,
+      homeD: 3.5,
+      laneIndex: 2,
+      speed: 13.5,
+      targetSpeed: 13.5,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#334155',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const adjLaneRear: TrafficAgent = {
+      ...sameLaneRear,
+      id: 'rear_adj',
+      s: 130,
+      d: 0.0, // adjacent center lane (3.5m left of player)
+      homeD: 0.0,
+      laneIndex: 1,
+    };
+    const trailingLead: TrafficAgent = {
+      ...sameLaneRear,
+      id: 'lead_behind',
+      kind: 'lead_car',
+      s: 120,
+      d: 3.5,
+      homeD: 3.5,
+      laneIndex: 2,
+    };
+    traffic.agents = [sameLaneRear, adjLaneRear, trailingLead];
+
+    // Player is stopped / signaling right at s=152 (just before turn_right at s=160)
+    const stoppedPlayer = { ...makePlayer(152, 3.5, 0), blinker: 'right' as const };
+    for (let i = 0; i < 120; i++) {
+      traffic.step(0.05, i * 0.05, stoppedPlayer);
+      // Neither same-lane nor adjacent-lane car may overtake or clip the stopped turning player
+      for (const car of [sameLaneRear, adjLaneRear, trailingLead]) {
+        expect(stoppedPlayer.s - car.s).toBeGreaterThanOrEqual(4.2 * 0.5 + 2.25 + 1.8);
+      }
+    }
+    expect(sameLaneRear.speed).toBeLessThan(0.2);
+    expect(adjLaneRear.speed).toBeLessThan(0.2);
+  });
+
+  it('keeps dart-out cyclists calmly on the far sidewalk after crossing and bounds lateral swerve speed continuously', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const dartCyc: TrafficAgent = {
+      id: 'dart_cyc_test',
+      kind: 'cyclist',
+      x: 0,
+      z: 0,
+      heading: Math.PI / 2,
+      s: 150,
+      d: -5.4,
+      homeD: -5.4,
+      speed: 0,
+      targetSpeed: 4.5,
+      width: 0.65,
+      length: 1.75,
+      height: 1.62,
+      color: '#dc2626',
+      state: 'darting_out',
+      crossDirection: 1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const parked: TrafficAgent = {
+      id: 'parked_cyc',
+      kind: 'parked_truck',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 200,
+      d: -2.0,
+      speed: 0,
+      targetSpeed: 0,
+      width: 1.85,
+      length: 5.0,
+      height: 2.6,
+      color: '#fff',
+      state: 'parked',
+      hazardLights: true,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const swerveCyc: TrafficAgent = {
+      ...dartCyc,
+      id: 'swerve_cyc_test',
+      s: 185,
+      d: -2.3,
+      homeD: undefined,
+      speed: 4.1,
+      targetSpeed: 4.1,
+      state: 'cruising',
+    };
+    traffic.agents = [dartCyc, parked, swerveCyc];
+
+    let maxLateralRate = 0;
+    for (let i = 0; i < 160; i++) {
+      const prevD = swerveCyc.d;
+      const prevDartD = dartCyc.d;
+      const wasDartResolved = dartCyc.resolved;
+      traffic.step(0.05, i * 0.05, makePlayer(135, -1.5, 6.0));
+      maxLateralRate = Math.max(maxLateralRate, Math.abs(swerveCyc.d - prevD) / 0.05);
+      // Dart cyclist must NEVER jump backward to the left side after crossing!
+      if (wasDartResolved) {
+        expect(dartCyc.d).toBeGreaterThan(2.5);
+        expect(Math.abs(dartCyc.d - prevDartD)).toBeLessThan(0.01);
+      }
+    }
+    expect(dartCyc.resolved).toBe(true);
+    // Lateral swerve/return speed is smoothly rate-limited (<= 1.0 m/s), zero sudden snap-back
+    expect(maxLateralRate).toBeLessThanOrEqual(1.0);
+  });
+
+  it('moves crossing pedestrians continuously without teleporting and stops cleanly before stepping into a car', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const ped: TrafficAgent = {
+      id: 'ped_continuous',
+      kind: 'pedestrian',
+      x: 0,
+      z: 0,
+      heading: Math.PI / 2,
+      s: 150,
+      d: -3.2,
+      homeD: -3.2,
+      speed: 0,
+      targetSpeed: 1.45,
+      width: 0.55,
+      length: 0.55,
+      height: 1.68,
+      color: '#333',
+      state: 'waiting_crosswalk',
+      pedIntent: 'assertive_cross',
+      crossDirection: 1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [ped];
+
+    let maxStepDist = 0;
+    for (let i = 0; i < 160; i++) {
+      const prevD = ped.d;
+      const prevS = ped.s;
+      traffic.step(0.05, i * 0.05, makePlayer(130, -1.2, 5.0));
+      maxStepDist = Math.max(maxStepDist, Math.hypot(ped.d - prevD, ped.s - prevS));
+      // Must progress monotonically without snapping back to start
+      expect(ped.d).toBeGreaterThanOrEqual(prevD - 1e-6);
+    }
+    expect(ped.resolved).toBe(true);
+    expect(ped.d).toBeGreaterThan(3.0);
+    expect(maxStepDist).toBeLessThan(0.15); // <= 3 m/s, zero teleport jumps
+    // After finishing crossing, pedestrian stays calmly at s=150 instead of drifting through an intersection curve
+    expect(ped.s).toBe(150);
+  });
 });
+
+
+

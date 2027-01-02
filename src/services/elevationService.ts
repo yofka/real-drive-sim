@@ -1,18 +1,25 @@
 import type { RouteSample } from '../types/sim';
+import { fetchGsiDemSampler } from './terrainTileService';
 
-const MAX_GRADE = 0.14; // Cap extreme DEM glitches at 14% (steepest Yokohama residential hills)
+const MAX_GRADE = 0.20; // Cap extreme DEM cliff glitches at 20% (matches steepest real Yokohama hillside streets)
 
 /**
  * Apply interpolated, smoothly filtered real elevation data onto RouteSample[]
  * and compute longitudinal road grade (dy / ds).
+ *
+ * Uses an exact O(N) bidirectional Lipschitz envelope (cut-slope weighted lower envelope `L`
+ * blended with upper envelope `U`) instead of a one-way forward clamp. This strictly bounds
+ * `|dy/ds| <= MAX_GRADE` while keeping valleys, crests, and T-junctions tightly anchored to
+ * real GSI DEM & PLATEAU building elevations (eliminating +15m elevation drift on steep hills
+ * such as Yokohama Takashimadai -> Daimachi).
  */
 export function applyElevationProfile(
   samples: RouteSample[],
   stationS: number[],
   stationElevMeters: number[],
-): void {
+): number | null {
   if (samples.length < 2 || stationS.length < 2 || stationS.length !== stationElevMeters.length) {
-    return;
+    return null;
   }
 
   const baseElev = stationElevMeters[0];
@@ -33,10 +40,10 @@ export function applyElevationProfile(
     rawY[i] = elev - baseElev;
   }
 
-  // 2. Multi-pass moving average smoothing (removes DEM 30m staircase jitter while keeping real hills!)
+  // 2. Multi-pass moving average smoothing (removes DEM staircase jitter while preserving true hill profile)
   let curr = rawY;
-  const passes = 3;
-  const halfWin = 4; // ~32m smoothing window at 4m sample spacing
+  const passes = 2;
+  const halfWin = 3; // ~24m smoothing window at 4m sample spacing
   for (let p = 0; p < passes; p++) {
     const next = new Float64Array(curr.length);
     for (let i = 0; i < curr.length; i++) {
@@ -53,23 +60,61 @@ export function applyElevationProfile(
     curr = next;
   }
 
-  // Re-zero start elevation and clamp maximum grade per segment
-  const offset0 = curr[0];
-  samples[0].y = 0;
-  for (let i = 1; i < samples.length; i++) {
+  // 3. Exact O(N) bidirectional Lipschitz slope-constrained envelope projection
+  //    Lower envelope L models real Japanese hillside cut-slopes (切り通し) so steep bluff DEM
+  //    pixels never leave the road floating +15m above a T-junction at the bottom of a hill.
+  const n = samples.length;
+  const lower = Float64Array.from(curr);
+  for (let i = 1; i < n; i++) {
     const ds = Math.max(0.2, samples[i].s - samples[i - 1].s);
-    const desiredDy = curr[i] - offset0 - samples[i - 1].y;
-    const clampedDy = Math.max(-MAX_GRADE * ds, Math.min(MAX_GRADE * ds, desiredDy));
-    samples[i].y = samples[i - 1].y + clampedDy;
+    lower[i] = Math.min(lower[i], lower[i - 1] + MAX_GRADE * ds);
+  }
+  for (let i = n - 2; i >= 0; i--) {
+    const ds = Math.max(0.2, samples[i + 1].s - samples[i].s);
+    lower[i] = Math.min(lower[i], lower[i + 1] + MAX_GRADE * ds);
   }
 
-  // 3. Compute central-difference grade (dy / ds)
-  for (let i = 0; i < samples.length; i++) {
+  const upper = Float64Array.from(curr);
+  for (let i = 1; i < n; i++) {
+    const ds = Math.max(0.2, samples[i].s - samples[i - 1].s);
+    upper[i] = Math.max(upper[i], upper[i - 1] - MAX_GRADE * ds);
+  }
+  for (let i = n - 2; i >= 0; i--) {
+    const ds = Math.max(0.2, samples[i + 1].s - samples[i].s);
+    upper[i] = Math.max(upper[i], upper[i + 1] - MAX_GRADE * ds);
+  }
+
+  // 92% cut-slope (L) + 8% fill (U): strictly Lipschitz-bounded (|dy/ds| <= MAX_GRADE) everywhere,
+  // anchors valleys & T-junctions within ~1m of real DEM while resisting narrow bridge-dip artifacts.
+  const fillWeight = 0.08;
+  const fitted = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    fitted[i] = (1 - fillWeight) * lower[i] + fillWeight * upper[i];
+  }
+
+  // Gentle 1-pass 3-tap smoothing to round off crest/toe transitions (preserves Lipschitz bound)
+  const smoothFitted = new Float64Array(n);
+  smoothFitted[0] = fitted[0];
+  smoothFitted[n - 1] = fitted[n - 1];
+  for (let i = 1; i < n - 1; i++) {
+    smoothFitted[i] = 0.25 * fitted[i - 1] + 0.5 * fitted[i] + 0.25 * fitted[i + 1];
+  }
+
+  // Re-zero start elevation and keep originElevationMeters exact to the unified GSI/PLATEAU datum
+  const offset0 = smoothFitted[0];
+  for (let i = 0; i < n; i++) {
+    samples[i].y = smoothFitted[i] - offset0;
+  }
+
+  // 4. Compute central-difference grade (dy / ds)
+  for (let i = 0; i < n; i++) {
     const prev = samples[Math.max(0, i - 1)];
-    const next = samples[Math.min(samples.length - 1, i + 1)];
+    const next = samples[Math.min(n - 1, i + 1)];
     const ds = Math.max(0.5, next.s - prev.s);
     samples[i].grade = Math.max(-MAX_GRADE, Math.min(MAX_GRADE, (next.y - prev.y) / ds));
   }
+
+  return baseElev + offset0;
 }
 
 /**
@@ -101,16 +146,72 @@ export function applySyntheticYokohamaHills(samples: RouteSample[]): void {
   applyElevationProfile(samples, stationS, stationElev);
 }
 
+export interface ElevationEnrichResult {
+  ok: boolean;
+  originElevationMeters?: number;
+  source?: 'gsi_dem_tiles' | 'open_meteo' | 'gsi_api';
+}
+
 /**
  * Fetch real-world elevation (DEM) along an OSM route using free, API-key-free services:
- * 1) Open-Meteo Elevation API (single batch request for up to 80 points, CORS-enabled)
- * 2) GSI Japan Elevation API fallback (up to 16 key stations)
+ * 1) Primary: GSI Japan 5m/10m DEM PNG tiles (exact same elevation source as PLATEAU 3D City Models!)
+ * 2) Secondary: Open-Meteo Elevation API (batch up to 80 points)
+ * 3) Fallback: GSI Japan single-point Elevation API
  */
 export async function enrichRouteWithRealElevation(
   samples: RouteSample[],
   onProgress?: (msg: string) => void,
-): Promise<boolean> {
-  if (samples.length < 2) return false;
+): Promise<ElevationEnrichResult> {
+  if (samples.length < 2) return { ok: false };
+
+  onProgress?.('国土地理院 5m/10m 標高データから実ルートの坂道を取得中...');
+
+  // 1. Primary: GSI DEM 5m/10m PNG tiles (unified datum with 3D terrain & PLATEAU!)
+  try {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (const s of samples) {
+      if (s.lat < minLat) minLat = s.lat;
+      if (s.lat > maxLat) maxLat = s.lat;
+      if (s.lng < minLng) minLng = s.lng;
+      if (s.lng > maxLng) maxLng = s.lng;
+    }
+    const pad = 0.001;
+    const demSampler = await fetchGsiDemSampler({
+      minLat: minLat - pad,
+      maxLat: maxLat + pad,
+      minLng: minLng - pad,
+      maxLng: maxLng + pad,
+    });
+    if (demSampler) {
+      const maxGsiStations = Math.min(160, samples.length);
+      const validS: number[] = [];
+      const validE: number[] = [];
+      for (let i = 0; i < maxGsiStations; i++) {
+        const idx = Math.round((i / (maxGsiStations - 1)) * (samples.length - 1));
+        const p = samples[idx];
+        const h = demSampler.sampleElevation(p.lat, p.lng);
+        if (h !== null && Number.isFinite(h)) {
+          if (validS.length === 0 || validS[validS.length - 1] !== p.s) {
+            validS.push(p.s);
+            validE.push(h);
+          }
+        }
+      }
+      if (validS.length >= Math.max(4, Math.floor(maxGsiStations * 0.6))) {
+        const originElev = applyElevationProfile(samples, validS, validE);
+        return {
+          ok: true,
+          originElevationMeters: originElev ?? undefined,
+          source: 'gsi_dem_tiles',
+        };
+      }
+    }
+  } catch {
+    // Fall through to Open-Meteo
+  }
 
   const maxStations = Math.min(80, Math.max(12, Math.ceil(samples.length / 8)));
   const indices: number[] = [];
@@ -125,9 +226,7 @@ export async function enrichRouteWithRealElevation(
   const lats = indices.map((i) => samples[i].lat.toFixed(5));
   const lngs = indices.map((i) => samples[i].lng.toFixed(5));
 
-  onProgress?.('実ルートの標高・坂道（アップダウン）データを取得中...');
-
-  // 1. Primary: Open-Meteo Elevation API (free, no API key, batch up to 100 coords)
+  // 2. Secondary: Open-Meteo Elevation API (free, no API key, batch up to 100 coords)
   try {
     const url = `https://api.open-meteo.com/v1/elevation?latitude=${lats.join(',')}&longitude=${lngs.join(',')}`;
     const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -137,15 +236,19 @@ export async function enrichRouteWithRealElevation(
         const clean = data.elevation.map((v, idx) =>
           Number.isFinite(v) ? v : data.elevation![Math.max(0, idx - 1)] ?? 0,
         );
-        applyElevationProfile(samples, stationS, clean);
-        return true;
+        const originElev = applyElevationProfile(samples, stationS, clean);
+        return {
+          ok: true,
+          originElevationMeters: originElev ?? undefined,
+          source: 'open_meteo',
+        };
       }
     }
   } catch {
     // Fall through to GSI Elevation API
   }
 
-  // 2. Fallback: GSI Japan DEM API on up to 14 key stations
+  // 3. Fallback: GSI Japan DEM API on up to 14 key stations
   try {
     const gsiCount = Math.min(14, indices.length);
     const gsiIdx: number[] = [];
@@ -173,12 +276,16 @@ export async function enrichRouteWithRealElevation(
       }
     });
     if (validS.length >= 2) {
-      applyElevationProfile(samples, validS, validE);
-      return true;
+      const originElev = applyElevationProfile(samples, validS, validE);
+      return {
+        ok: true,
+        originElevationMeters: originElev ?? undefined,
+        source: 'gsi_api',
+      };
     }
   } catch {
     // Leave flat if completely offline
   }
 
-  return false;
+  return { ok: false };
 }

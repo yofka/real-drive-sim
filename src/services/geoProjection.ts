@@ -1,30 +1,141 @@
 import type { GeoPoint, RouteSample } from '../types/sim';
 
-const EARTH_RADIUS_M = 6378137;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
+const WGS84_A = 6378137.0;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2 - WGS84_F);
 
 /**
- * Project WGS84 (lat, lng) into Three.js XZ plane (meters).
+ * Exact WGS84 local radii of curvature at latitude `latRad`:
+ * - M (meridional radius, N-S): ~6,357,175 m at 35.6°N (vs equatorial 6,378,137 m, eliminating 3.33 m/km drift!)
+ * - N (prime vertical radius, E-W): ~6,385,375 m at 35.6°N
+ */
+function wgs84LocalRadii(latRad: number): { M: number; N: number } {
+  const sinLat = Math.sin(latRad);
+  const denom = 1 - WGS84_E2 * sinLat * sinLat;
+  const sqrtDenom = Math.sqrt(denom);
+  return {
+    M: (WGS84_A * (1 - WGS84_E2)) / (denom * sqrtDenom),
+    N: WGS84_A / sqrtDenom,
+  };
+}
+
+/**
+ * Project WGS84 (lat, lng) into Three.js XZ plane (meters) using the EXACT same
+ * WGS84 ECEF -> local EUS tangent-plane basis as PLATEAU 3D Tiles.
+ * Eliminates both equatorial-sphere N-S drift (3.33 m/km) and meridian convergence error.
  * +X = East, -Z = North, +Z = South.
  */
 export function geoToLocalXZ(point: GeoPoint, origin: GeoPoint): { x: number; z: number } {
-  const latRad = origin.lat * DEG_TO_RAD;
-  const dLat = (point.lat - origin.lat) * DEG_TO_RAD;
-  const dLng = (point.lng - origin.lng) * DEG_TO_RAD;
-  const x = dLng * Math.cos(latRad) * EARTH_RADIUS_M;
-  const z = -dLat * EARTH_RADIUS_M;
+  const phi = origin.lat * DEG_TO_RAD;
+  const lam = origin.lng * DEG_TO_RAD;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const sinLam = Math.sin(lam);
+  const cosLam = Math.cos(lam);
+
+  const p = geodeticToEcef(point.lat, point.lng, 0);
+  const o = geodeticToEcef(origin.lat, origin.lng, 0);
+  const dx = p.x - o.x;
+  const dy = p.y - o.y;
+  const dz = p.z - o.z;
+
+  const x = -sinLam * dx + cosLam * dy;
+  const z = sinPhi * cosLam * dx + sinPhi * sinLam * dy - cosPhi * dz;
   return { x, z };
 }
 
 /**
- * Inverse projection from Three.js XZ meters back to WGS84 (lat, lng).
+ * Inverse projection from Three.js XZ meters back to WGS84 (lat, lng),
+ * matching `geoToLocalXZ` to sub-millimeter precision across multi-kilometer routes.
  */
 export function localXZToGeo(x: number, z: number, origin: GeoPoint): GeoPoint {
   const latRad = origin.lat * DEG_TO_RAD;
-  const lat = origin.lat + (-z / EARTH_RADIUS_M) * RAD_TO_DEG;
-  const lng = origin.lng + (x / (EARTH_RADIUS_M * Math.cos(latRad))) * RAD_TO_DEG;
+  const { M, N } = wgs84LocalRadii(latRad);
+  let lat = origin.lat + (-z / M) * RAD_TO_DEG;
+  let lng = origin.lng + (x / (N * Math.cos(latRad))) * RAD_TO_DEG;
+
+  for (let iter = 0; iter < 2; iter++) {
+    const cur = geoToLocalXZ({ lat, lng }, origin);
+    const errX = x - cur.x;
+    const errZ = z - cur.z;
+    if (Math.abs(errX) < 1e-6 && Math.abs(errZ) < 1e-6) break;
+    lat += (-errZ / M) * RAD_TO_DEG;
+    lng += (errX / (N * Math.cos(lat * DEG_TO_RAD))) * RAD_TO_DEG;
+  }
   return { lat, lng };
+}
+
+/**
+ * Convert WGS84 geodetic (lat deg, lng deg, ellipsoidal height meters) to ECEF XYZ (meters).
+ */
+export function geodeticToEcef(
+  latDeg: number,
+  lngDeg: number,
+  ellipsoidalHeightM = 0,
+): { x: number; y: number; z: number } {
+  const lat = latDeg * DEG_TO_RAD;
+  const lng = lngDeg * DEG_TO_RAD;
+  const sinLat = Math.sin(lat);
+  const cosLat = Math.cos(lat);
+  const sinLng = Math.sin(lng);
+  const cosLng = Math.cos(lng);
+
+  const nu = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  return {
+    x: (nu + ellipsoidalHeightM) * cosLat * cosLng,
+    y: (nu + ellipsoidalHeightM) * cosLat * sinLng,
+    z: (nu * (1 - WGS84_E2) + ellipsoidalHeightM) * sinLat,
+  };
+}
+
+/**
+ * Compute column-major 4x4 rigid transform matrix elements (for THREE.Matrix4.fromArray)
+ * that map WGS84 ECEF coordinates (used by PLATEAU 3D Tiles) into real-drive-sim's
+ * right-handed local tangent frame at `origin`:
+ *   +X = East, +Y = Up, +Z = South (-Z = North)
+ * with `origin` at `originEllipsoidalHeightM` mapped to (0, 0, 0).
+ */
+export function computeEcefToLocalEusMatrixElements(
+  origin: GeoPoint,
+  originEllipsoidalHeightM: number,
+): number[] {
+  const phi = origin.lat * DEG_TO_RAD;
+  const lam = origin.lng * DEG_TO_RAD;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const sinLam = Math.sin(lam);
+  const cosLam = Math.cos(lam);
+
+  // Orthonormal right-handed basis rows (East, Up, South) in ECEF:
+  // eEast  = (-sinLam,           cosLam,           0)
+  // eUp    = ( cosPhi * cosLam,  cosPhi * sinLam,  sinPhi)
+  // eSouth = ( sinPhi * cosLam,  sinPhi * sinLam, -cosPhi)
+  const r00 = -sinLam;
+  const r01 = cosLam;
+  const r02 = 0;
+
+  const r10 = cosPhi * cosLam;
+  const r11 = cosPhi * sinLam;
+  const r12 = sinPhi;
+
+  const r20 = sinPhi * cosLam;
+  const r21 = sinPhi * sinLam;
+  const r22 = -cosPhi;
+
+  const p0 = geodeticToEcef(origin.lat, origin.lng, originEllipsoidalHeightM);
+  const tx = -(r00 * p0.x + r01 * p0.y + r02 * p0.z);
+  const ty = -(r10 * p0.x + r11 * p0.y + r12 * p0.z);
+  const tz = -(r20 * p0.x + r21 * p0.y + r22 * p0.z);
+
+  // Column-major order as expected by THREE.Matrix4.fromArray()
+  return [
+    r00, r10, r20, 0,
+    r01, r11, r21, 0,
+    r02, r12, r22, 0,
+    tx,  ty,  tz,  1,
+  ];
 }
 
 /**
@@ -110,6 +221,9 @@ export function sampleRouteAtS(samples: RouteSample[], s: number): RouteSample {
     yellowCenterLine: t < 0.5 ? a.yellowCenterLine : b.yellowCenterLine,
     hasSidewalk: t < 0.5 ? a.hasSidewalk : b.hasSidewalk,
     curvature: a.curvature + (b.curvature - a.curvature) * t,
+    oneway: t < 0.5 ? a.oneway : b.oneway,
+    turnLanes: t < 0.5 ? a.turnLanes : b.turnLanes,
+    roadName: t < 0.5 ? a.roadName : b.roadName,
   };
 }
 
@@ -227,6 +341,9 @@ export function resamplePolyline(
     category: RouteSample['category'];
     yellowCenterLine: boolean;
     hasSidewalk: boolean;
+    oneway?: boolean;
+    turnLanes?: string[];
+    roadName?: string;
   }>,
   origin: GeoPoint,
   stepMeters = 4,
@@ -250,6 +367,9 @@ export function resamplePolyline(
       category: p.category,
       yellowCenterLine: p.yellowCenterLine,
       hasSidewalk: p.hasSidewalk,
+      oneway: p.oneway,
+      turnLanes: p.turnLanes,
+      roadName: p.roadName,
       x,
       z,
     });
@@ -367,6 +487,9 @@ export function resamplePolyline(
       yellowCenterLine: p.yellowCenterLine,
       hasSidewalk: p.hasSidewalk,
       curvature: 0,
+      oneway: p.oneway,
+      turnLanes: p.turnLanes,
+      roadName: p.roadName,
     };
   });
 
