@@ -161,5 +161,42 @@ describe('RuleEngine (Japanese Road Traffic Act)', () => {
     engine.step(0.1, 2.0, makeVehicle({ s: 130, d: 3.5, speed: 8.0 }), BASE_INPUT, [], false);
     expect(engine.incidents.some((i) => i.code === 'YELLOW_LINE_CROSS')).toBe(false);
   });
+
+  it('does not unfairly deduct collision points when a faster rear AI car hits a stopped or turning player from behind', () => {
+    const engine = new RuleEngine(route, BASE_CONFIG, VEHICLE_SPECS.compact);
+    const rearCar: TrafficAgent = {
+      id: 'rear_fast',
+      kind: 'rear_car',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 116.5,
+      d: -1.4,
+      speed: 8.0,
+      targetSpeed: 10.0,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#475569',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+
+    engine.step(
+      0.1,
+      2.0,
+      makeVehicle({ s: 120, d: -1.4, speed: 0.5, blinker: 'right' }),
+      BASE_INPUT,
+      [rearCar],
+      false,
+    );
+    expect(engine.incidents.some((i) => i.code === 'COLLISION_OR_NEARMISS')).toBe(false);
+    expect(engine.score).toBe(100);
+  });
 });
 

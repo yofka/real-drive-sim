@@ -435,6 +435,15 @@ export class RuleEngine {
 
       // 6a. Direct collision or extreme near-miss
       if (longGap < 0.15 && latGap < 0.12 && this.canFire(`hit_${agent.id}`, simTimeSec, 5)) {
+        // Never unfairly blame the player when a faster AI vehicle hits a stopped/slowing/turning player from behind
+        const isRearEndedByAi =
+          (agent.kind === 'rear_car' || agent.kind === 'lead_car') &&
+          ds < -1.0 &&
+          agent.speed > Math.max(0, vehicle.speed) + 0.4 &&
+          (speedKmh < 18 || vehicle.blinker !== 'none');
+        if (isRearEndedByAi) {
+          continue;
+        }
         const label =
           agent.kind === 'cyclist'
             ? '自転車'

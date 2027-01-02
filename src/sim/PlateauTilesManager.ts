@@ -464,16 +464,12 @@ function hashBuildingId(id: number): number {
  * buildings are immediately distinguishable with strong 3D depth:
  * 1) Per-`_BATCHID` realistic Japanese facade tones (via vertex colors)
  * 2) Distinct darker rooftop colors via world-space surface normals (`worldNormal.y > 0.62`)
- * 3) Subtle directional wall-facet contrast + vertical grounding gradient (fake AO)
- * 4) Crisp batched architectural edge outlines (`THREE.EdgesGeometry`, 26 deg threshold)
+ * 3) Crisp directional wall-facet contrast + vertical grounding gradient (fake AO)
  *
  * Textured PLATEAU meshes (with real photo `mat.map`) are left untouched.
- * MUST be invoked AFTER `sanitizeMeshRoadIntrusions` so removed buildings leave no outlines.
+ * Does NOT attach child `LineSegments` outlines (which can desync under 3d-tiles-renderer TilesGroup).
  */
-export function enhanceUntexturedPlateauBuildingMesh(
-  mesh: THREE.Mesh,
-  sharedEdgeMaterial?: THREE.LineBasicMaterial,
-): boolean {
+export function enhanceUntexturedPlateauBuildingMesh(mesh: THREE.Mesh): boolean {
   if (!mesh.geometry || mesh.userData.__plateauStyled) return false;
 
   const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
@@ -528,7 +524,7 @@ export function enhanceUntexturedPlateauBuildingMesh(
     }
   }
 
-  // Pass 2: assign per-vertex architectural wall/roof color with facet contrast & vertical AO
+  // Pass 2: assign per-vertex architectural wall/roof color with crisp facet contrast & vertical AO
   const colors = new Float32Array(posAttr.count * 3);
   const tmpColor = new THREE.Color();
 
@@ -556,13 +552,13 @@ export function enhanceUntexturedPlateauBuildingMesh(
     } else {
       const wallHex = JAPANESE_FACADE_PALETTE[Math.floor(h1 * JAPANESE_FACADE_PALETTE.length)];
       tmpColor.setHex(wallHex);
-      const wallJitter = 0.93 + h2 * 0.14;
-      // Subtle directional facet separation so perpendicular walls stay distinct even in shadow
-      const facetShade = 0.9 + 0.1 * (nx * 0.65 + nz * 0.76);
+      const wallJitter = 0.92 + h2 * 0.16;
+      // Crisp directional facet separation so perpendicular walls & corners read clearly without wireframe lines
+      const facetShade = 0.84 + 0.16 * (nx * 0.65 + nz * 0.76);
       const bounds = buildingYBounds.get(bid);
       const span = bounds ? Math.max(3.5, bounds.maxY - bounds.minY) : 10;
       const hFrac = bounds ? Math.max(0, Math.min(1, (vertWorldY[i] - bounds.minY) / span)) : 0.5;
-      const ao = 0.87 + 0.15 * Math.sqrt(hFrac);
+      const ao = 0.85 + 0.17 * Math.sqrt(hFrac);
       tmpColor.multiplyScalar(wallJitter * facetShade * ao);
     }
 
@@ -584,58 +580,6 @@ export function enhanceUntexturedPlateauBuildingMesh(
       }
       mat.needsUpdate = true;
     }
-  }
-
-  // Pass 3: crisp batched architectural edge outlines (26 deg catches building corners & rooflines)
-  // Build from non-degenerate triangles only so road-sanitized buildings never leave ghost outlines.
-  const idx = geo.getIndex();
-  let edgeSourceGeo: THREE.BufferGeometry = geo;
-  let ownsCleanGeo = false;
-  if (idx) {
-    const cleanIndices: number[] = [];
-    const va = new THREE.Vector3();
-    const vb = new THREE.Vector3();
-    const vc = new THREE.Vector3();
-    for (let t = 0; t < idx.count; t += 3) {
-      const i0 = idx.getX(t);
-      const i1 = idx.getX(t + 1);
-      const i2 = idx.getX(t + 2);
-      if (i0 === i1 || i1 === i2 || i2 === i0) continue;
-      va.fromBufferAttribute(posAttr, i0);
-      vb.fromBufferAttribute(posAttr, i1);
-      vc.fromBufferAttribute(posAttr, i2);
-      if (va.distanceToSquared(vb) < 1e-6 || vb.distanceToSquared(vc) < 1e-6) continue;
-      cleanIndices.push(i0, i1, i2);
-    }
-    if (cleanIndices.length < idx.count) {
-      const cleanGeo = new THREE.BufferGeometry();
-      cleanGeo.setAttribute('position', posAttr);
-      cleanGeo.setIndex(cleanIndices);
-      edgeSourceGeo = cleanGeo;
-      ownsCleanGeo = true;
-    }
-  }
-
-  const edgesGeo = new THREE.EdgesGeometry(edgeSourceGeo, 26);
-  if (ownsCleanGeo) {
-    edgeSourceGeo.dispose();
-  }
-  if (edgesGeo.attributes.position && edgesGeo.attributes.position.count > 0) {
-    const edgeMat =
-      sharedEdgeMaterial ??
-      new THREE.LineBasicMaterial({
-        color: 0x334155,
-        transparent: true,
-        opacity: 0.34,
-        fog: true,
-        depthWrite: false,
-      });
-    const outline = new THREE.LineSegments(edgesGeo, edgeMat);
-    outline.name = '__plateau_outline';
-    outline.renderOrder = 1;
-    mesh.add(outline);
-  } else {
-    edgesGeo.dispose();
   }
 
   mesh.userData.__plateauStyled = true;
@@ -663,7 +607,6 @@ export class PlateauTilesManager {
   private readonly sanitizedScenes = new WeakSet<THREE.Object3D>();
   private readonly pendingCalibrationScenes = new Map<THREE.Object3D, number>();
   private readonly visibleBuildingTiles = new Map<THREE.Object3D, VisibleBuildingTileSummary>();
-  private readonly sharedEdgeMaterial: THREE.LineBasicMaterial;
   private dracoLoader: DRACOLoader | null = null;
   private disposed = false;
 
@@ -707,13 +650,6 @@ export class PlateauTilesManager {
     this.isTerrainReady = options?.isTerrainReady;
     this.onTilesChanged = options?.onTilesChanged;
     this.roadIndex = buildRoadSpatialIndex(route.samples, 0.55, route.intersections);
-    this.sharedEdgeMaterial = new THREE.LineBasicMaterial({
-      color: timeOfDay === 'night' ? 0x0f172a : 0x334155,
-      transparent: true,
-      opacity: timeOfDay === 'night' ? 0.45 : 0.34,
-      fog: true,
-      depthWrite: false,
-    });
 
     this.transformGroup.matrixAutoUpdate = false;
     this.updateTransformMatrix();
@@ -1126,7 +1062,7 @@ export class PlateauTilesManager {
           0.55,
           this.roadIndex,
         );
-        enhanceUntexturedPlateauBuildingMesh(mesh, this.sharedEdgeMaterial);
+        enhanceUntexturedPlateauBuildingMesh(mesh);
       }
       if (removedHere > 0) {
         this.sanitizedBuildingCount += removedHere;
@@ -1209,7 +1145,6 @@ export class PlateauTilesManager {
       }
     }
     this.tilesets.length = 0;
-    this.sharedEdgeMaterial.dispose();
     if (this.dracoLoader) {
       this.dracoLoader.dispose();
       this.dracoLoader = null;

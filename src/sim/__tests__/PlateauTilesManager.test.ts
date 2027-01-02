@@ -234,14 +234,9 @@ describe('PlateauTilesManager road sanitizer & flat-roadside calibration', () =>
     expect(b1RoofLum).toBeLessThan(b1WallLum * 0.8);
     expect(Math.abs(b1WallLum - b2WallLum)).toBeGreaterThan(0.01);
 
-    // Outline LineSegments child exists and has ZERO vertices inside the sanitized road intrusion (x ~ 0)
-    const outline = mesh.children.find((c) => c instanceof THREE.LineSegments) as THREE.LineSegments | undefined;
-    expect(outline).toBeDefined();
-    const edgePos = outline!.geometry.getAttribute('position') as THREE.BufferAttribute;
-    expect(edgePos.count).toBeGreaterThan(0);
-    for (let i = 0; i < edgePos.count; i++) {
-      expect(Math.abs(edgePos.getX(i))).toBeGreaterThan(8.0);
-    }
+    // Must NOT attach LineSegments wireframe children (prevents TilesGroup ECEF sky-line desync)
+    const outline = mesh.children.find((c) => c instanceof THREE.LineSegments);
+    expect(outline).toBeUndefined();
 
     // Photo-textured meshes (mat.map present) MUST be preserved untouched
     const texMesh = buildBatchedBoxMesh([{ batchId: 5, cx: 14, cy: 5, cz: -50, w: 8, h: 10, d: 8 }]);

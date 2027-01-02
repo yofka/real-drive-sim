@@ -580,6 +580,213 @@ describe('TrafficAI & ReplayRecorder', () => {
     // Left parked car (width 1.62m) tucks cleanly at left curb (~-5.47m), not middle lane!
     expect(computeParkedVehicleD(6.5, 1.62, -1)).toBeCloseTo(-5.47, 1);
   });
+
+  it('prevents same-lane and adjacent-lane rear/lead cars from overtaking or colliding with a player slowing/stopping at a turn', () => {
+    const turnRoute = {
+      ...route,
+      samples: route.samples.map((s) => ({
+        ...s,
+        oneway: true,
+        lanes: 3,
+        roadWidth: 10.5,
+      })),
+      features: [
+        {
+          id: 'turn_izumi',
+          kind: 'turn_right' as const,
+          s: 160,
+          lat: 35.475,
+          lng: 139.622,
+          x: 0,
+          y: 0,
+          z: -160,
+          heading: 0,
+          grade: 0,
+          label: '泉町を右折',
+        },
+      ],
+    };
+    const traffic = new TrafficSimulation(turnRoute, TEST_CONFIG);
+
+    const sameLaneRear: TrafficAgent = {
+      id: 'rear_same',
+      kind: 'rear_car',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 132,
+      d: 3.5,
+      homeD: 3.5,
+      laneIndex: 2,
+      speed: 13.5,
+      targetSpeed: 13.5,
+      width: 1.7,
+      length: 4.2,
+      height: 1.5,
+      color: '#334155',
+      state: 'cruising',
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const adjLaneRear: TrafficAgent = {
+      ...sameLaneRear,
+      id: 'rear_adj',
+      s: 130,
+      d: 0.0, // adjacent center lane (3.5m left of player)
+      homeD: 0.0,
+      laneIndex: 1,
+    };
+    const trailingLead: TrafficAgent = {
+      ...sameLaneRear,
+      id: 'lead_behind',
+      kind: 'lead_car',
+      s: 120,
+      d: 3.5,
+      homeD: 3.5,
+      laneIndex: 2,
+    };
+    traffic.agents = [sameLaneRear, adjLaneRear, trailingLead];
+
+    // Player is stopped / signaling right at s=152 (just before turn_right at s=160)
+    const stoppedPlayer = { ...makePlayer(152, 3.5, 0), blinker: 'right' as const };
+    for (let i = 0; i < 120; i++) {
+      traffic.step(0.05, i * 0.05, stoppedPlayer);
+      // Neither same-lane nor adjacent-lane car may overtake or clip the stopped turning player
+      for (const car of [sameLaneRear, adjLaneRear, trailingLead]) {
+        expect(stoppedPlayer.s - car.s).toBeGreaterThanOrEqual(4.2 * 0.5 + 2.25 + 1.8);
+      }
+    }
+    expect(sameLaneRear.speed).toBeLessThan(0.2);
+    expect(adjLaneRear.speed).toBeLessThan(0.2);
+  });
+
+  it('keeps dart-out cyclists calmly on the far sidewalk after crossing and bounds lateral swerve speed continuously', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const dartCyc: TrafficAgent = {
+      id: 'dart_cyc_test',
+      kind: 'cyclist',
+      x: 0,
+      z: 0,
+      heading: Math.PI / 2,
+      s: 150,
+      d: -5.4,
+      homeD: -5.4,
+      speed: 0,
+      targetSpeed: 4.5,
+      width: 0.65,
+      length: 1.75,
+      height: 1.62,
+      color: '#dc2626',
+      state: 'darting_out',
+      crossDirection: 1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const parked: TrafficAgent = {
+      id: 'parked_cyc',
+      kind: 'parked_truck',
+      x: 0,
+      z: 0,
+      heading: 0,
+      s: 200,
+      d: -2.0,
+      speed: 0,
+      targetSpeed: 0,
+      width: 1.85,
+      length: 5.0,
+      height: 2.6,
+      color: '#fff',
+      state: 'parked',
+      hazardLights: true,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    const swerveCyc: TrafficAgent = {
+      ...dartCyc,
+      id: 'swerve_cyc_test',
+      s: 185,
+      d: -2.3,
+      homeD: undefined,
+      speed: 4.1,
+      targetSpeed: 4.1,
+      state: 'cruising',
+    };
+    traffic.agents = [dartCyc, parked, swerveCyc];
+
+    let maxLateralRate = 0;
+    for (let i = 0; i < 160; i++) {
+      const prevD = swerveCyc.d;
+      const prevDartD = dartCyc.d;
+      const wasDartResolved = dartCyc.resolved;
+      traffic.step(0.05, i * 0.05, makePlayer(135, -1.5, 6.0));
+      maxLateralRate = Math.max(maxLateralRate, Math.abs(swerveCyc.d - prevD) / 0.05);
+      // Dart cyclist must NEVER jump backward to the left side after crossing!
+      if (wasDartResolved) {
+        expect(dartCyc.d).toBeGreaterThan(2.5);
+        expect(Math.abs(dartCyc.d - prevDartD)).toBeLessThan(0.01);
+      }
+    }
+    expect(dartCyc.resolved).toBe(true);
+    // Lateral swerve/return speed is smoothly rate-limited (<= 1.0 m/s), zero sudden snap-back
+    expect(maxLateralRate).toBeLessThanOrEqual(1.0);
+  });
+
+  it('moves crossing pedestrians continuously without teleporting and stops cleanly before stepping into a car', () => {
+    const traffic = new TrafficSimulation(route, TEST_CONFIG);
+    const ped: TrafficAgent = {
+      id: 'ped_continuous',
+      kind: 'pedestrian',
+      x: 0,
+      z: 0,
+      heading: Math.PI / 2,
+      s: 150,
+      d: -3.2,
+      homeD: -3.2,
+      speed: 0,
+      targetSpeed: 1.45,
+      width: 0.55,
+      length: 0.55,
+      height: 1.68,
+      color: '#333',
+      state: 'waiting_crosswalk',
+      pedIntent: 'assertive_cross',
+      crossDirection: 1,
+      hazardLights: false,
+      brakeLights: false,
+      blinker: 'none',
+      waitTimer: 0,
+      resolved: false,
+      honked: false,
+    };
+    traffic.agents = [ped];
+
+    let maxStepDist = 0;
+    for (let i = 0; i < 160; i++) {
+      const prevD = ped.d;
+      const prevS = ped.s;
+      traffic.step(0.05, i * 0.05, makePlayer(130, -1.2, 5.0));
+      maxStepDist = Math.max(maxStepDist, Math.hypot(ped.d - prevD, ped.s - prevS));
+      // Must progress monotonically without snapping back to start
+      expect(ped.d).toBeGreaterThanOrEqual(prevD - 1e-6);
+    }
+    expect(ped.resolved).toBe(true);
+    expect(ped.d).toBeGreaterThan(3.0);
+    expect(maxStepDist).toBeLessThan(0.15); // <= 3 m/s, zero teleport jumps
+    // After finishing crossing, pedestrian stays calmly at s=150 instead of drifting through an intersection curve
+    expect(ped.s).toBe(150);
+  });
 });
+
 
 
